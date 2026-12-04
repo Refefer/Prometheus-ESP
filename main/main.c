@@ -839,6 +839,24 @@ static void browser_closed(void)
 }
 
 /*
+ * The first-boot wizard closing. Nothing but the wizard has been drawn yet,
+ * so this is the dashboard's first build rather than a refresh of one:
+ * header, footer, tiles, and the tick that repaints them. Handing the wizard
+ * browser_closed here instead drew the tiles alone, on a bare screen, with
+ * nothing to update them until a restart.
+ *
+ * It runs whether or not a network was joined: leaving the wizard early
+ * still has to land somewhere with a gear on it.
+ */
+static void first_setup_closed(void)
+{
+    build_dashboard();
+    lv_timer_create(dashboard_tick, 250, NULL);
+    poller_reload();
+    s_seen_gen = UINT32_MAX;
+}
+
+/*
  * Runs in the LVGL task. Compares the poller's generation with != rather than
  * > so a uint32 wrap is a non-event, and still repaints the age readout when
  * no new data arrived, because "updated 40s ago" has to keep counting.
@@ -1046,7 +1064,7 @@ void app_main(void)
         } else {
             /* First boot: land straight in setup rather than showing a
              * dashboard that cannot possibly have data. */
-            ui_setup_open(browser_closed);
+            ui_setup_open(first_setup_closed);
         }
         lvgl_port_unlock();
     }
@@ -1057,7 +1075,11 @@ void app_main(void)
         ESP_LOGE(TAG, "the poller did not start");
     }
 
-    if (secrets_have_wifi() && webcfg_start() != ESP_OK) {
+    /* Unconditionally, for the same reason as the poller: the listener binds
+     * before there is an address and answers once there is one. Gating it on
+     * stored credentials left a panel set up through the wizard refusing
+     * connections until its next restart. */
+    if (webcfg_start() != ESP_OK) {
         ESP_LOGW(TAG, "config endpoint unavailable");
     }
 
