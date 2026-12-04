@@ -5,6 +5,7 @@
 #include "esp_sntp.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -32,6 +33,52 @@ static void on_sync(struct timeval *tv)
  * to something odd".
  */
 #define PLAUSIBLE_AFTER 1704067200
+
+/*
+ * POSIX strings carry their own daylight-saving rules, which is why a bare
+ * offset is not offered: "UTC-5" is right for half the year. The sign is
+ * inverted from the everyday one -- EST5 is UTC-5.
+ */
+static const timekeep_zone_t k_zones[] = {
+    { "UTC",                   "UTC0" },
+    { "Hawaii",                "HST10" },
+    { "Alaska",                "AKST9AKDT,M3.2.0,M11.1.0" },
+    { "US Pacific",            "PST8PDT,M3.2.0,M11.1.0" },
+    { "US Mountain",           "MST7MDT,M3.2.0,M11.1.0" },
+    { "Arizona",               "MST7" },
+    { "US Central",            "CST6CDT,M3.2.0,M11.1.0" },
+    { "US Eastern",            "EST5EDT,M3.2.0,M11.1.0" },
+    { "Atlantic Canada",       "AST4ADT,M3.2.0,M11.1.0" },
+    { "Brazil (Sao Paulo)",    "<-03>3" },
+    { "UK / Ireland",          "GMT0BST,M3.5.0/1,M10.5.0" },
+    { "Central Europe",        "CET-1CEST,M3.5.0,M10.5.0/3" },
+    { "Eastern Europe",        "EET-2EEST,M3.5.0/3,M10.5.0/4" },
+    { "Istanbul / Moscow",     "<+03>-3" },
+    { "Gulf (Dubai)",          "<+04>-4" },
+    { "India",                 "IST-5:30" },
+    { "Indochina (Bangkok)",   "<+07>-7" },
+    { "China / Singapore",     "<+08>-8" },
+    { "Japan / Korea",         "JST-9" },
+    { "Australia East (Sydney)", "AEST-10AEDT,M10.1.0,M4.1.0/3" },
+    { "Queensland",            "AEST-10" },
+    { "New Zealand",           "NZST-12NZDT,M9.5.0,M4.1.0/3" },
+};
+#define N_ZONES ((int)(sizeof(k_zones) / sizeof(k_zones[0])))
+
+const timekeep_zone_t *timekeep_zones(int *count)
+{
+    if (count) *count = N_ZONES;
+    return k_zones;
+}
+
+int timekeep_zone_index(const char *tz)
+{
+    if (tz == NULL) return -1;
+    for (int i = 0; i < N_ZONES; i++) {
+        if (strcmp(k_zones[i].tz, tz) == 0) return i;
+    }
+    return -1;
+}
 
 void timekeep_set_tz(const char *tz)
 {

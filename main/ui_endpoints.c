@@ -10,6 +10,7 @@
 #include "prom_text.h"
 #include "ui_kbd.h"
 #include "ui_layout.h"
+#include "timekeep.h"
 #include "ui_theme.h"
 #include "ui_setup.h"
 #include "ui_widgets.h"
@@ -34,7 +35,7 @@ static lv_obj_t *s_ep_dd, *s_new_btn, *s_del_btn;
 static lv_obj_t *s_url_btn, *s_url_lbl, *s_name_btn, *s_poll_lbl, *s_result;
 
 /* Device tab. */
-static lv_obj_t *s_theme_dd, *s_rot_sw, *s_dwell_dd, *s_net_lbl;
+static lv_obj_t *s_theme_dd, *s_rot_sw, *s_dwell_dd, *s_net_lbl, *s_tz_dd;
 static lv_obj_t *s_tok_lbl, *s_push_lbl;
 
 /*
@@ -453,6 +454,26 @@ static void dwell_cb(lv_event_t *e)
 }
 
 /*
+ * The clock itself is not settable: SNTP sets it, and a hand-entered time
+ * would be overwritten at the next sync. What the network cannot know is
+ * where the panel hangs, so the zone is the setting. Applied as it is
+ * chosen, so the header clock behind the sheet is right when it closes.
+ */
+static void tz_cb(lv_event_t *e)
+{
+    int n = 0;
+    const timekeep_zone_t *z = timekeep_zones(&n);
+    uint16_t sel = lv_dropdown_get_selected(lv_event_get_target(e));
+    /* Past the list is the custom string a push set; choosing it keeps it. */
+    if (sel >= n) return;
+    config_t *c = config_get();
+    strncpy(c->device.tz, z[sel].tz, sizeof(c->device.tz) - 1);
+    c->device.tz[sizeof(c->device.tz) - 1] = '\0';
+    timekeep_set_tz(c->device.tz);
+    config_touch();
+}
+
+/*
  * Hands the screen to the WiFi wizard.
  *
  * Closes first rather than stacking a second full-screen sheet on the first:
@@ -474,7 +495,7 @@ static void clear_tab_widgets(void)
 {
     s_ep_dd = s_new_btn = s_del_btn = NULL;
     s_url_btn = s_url_lbl = s_name_btn = s_poll_lbl = s_result = NULL;
-    s_theme_dd = s_rot_sw = s_dwell_dd = s_net_lbl = NULL;
+    s_theme_dd = s_rot_sw = s_dwell_dd = s_net_lbl = s_tz_dd = NULL;
     s_tok_lbl = s_push_lbl = NULL;
 }
 
@@ -597,6 +618,30 @@ static void build_device_tab(void)
         wifi_mgr_info(ip, sizeof(ip), &rssi);
         if (ip[0]) lv_label_set_text_fmt(s_net_lbl, "%s   %d dBm", ip, (int)rssi);
         else       lv_label_set_text(s_net_lbl, "not connected");
+    }
+
+    /* Time zone, beside the network line: both are "where is this panel". */
+    caption("Time zone", x0 + 470, 74);
+    {
+        int n = 0;
+        const timekeep_zone_t *z = timekeep_zones(&n);
+        char zopts[640];
+        size_t zw = 0;
+        for (int i = 0; i < n && zw < sizeof(zopts); i++) {
+            zw += (size_t)snprintf(zopts + zw, sizeof(zopts) - zw, "%s%s",
+                                   i ? "\n" : "", z[i].label);
+        }
+        int zsel = timekeep_zone_index(c->device.tz);
+        /* A zone pushed over HTTP that the list does not offer is shown as
+         * the string it is, not replaced by a neighbour nobody chose. */
+        if (zsel < 0 && zw < sizeof(zopts)) {
+            snprintf(zopts + zw, sizeof(zopts) - zw, "\n%s", c->device.tz);
+            zsel = n;
+        }
+        s_tz_dd = make_dropdown(s_body, zopts, tz_cb, NULL);
+        lv_obj_set_size(s_tz_dd, 290, FIELD_H);
+        lv_obj_set_pos(s_tz_dd, x0 + 470, 96);
+        lv_dropdown_set_selected(s_tz_dd, (uint16_t)zsel);
     }
 
     /* config push */

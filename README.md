@@ -347,7 +347,9 @@ room. Wi-Fi setup and the IP address are in the settings sheet -- both are thing
 you touch once, while setting the device up, and that is where setting up
 happens.
 
-The clock is SNTP, and `device.tz` is a POSIX TZ string (`EST5EDT,M3.2.0,M11.1.0`,
+The clock is SNTP, so there is no date or time to set by hand -- only where
+the panel hangs. The gear's Device tab has a **Time zone** list of named
+zones; over HTTP, `device.tz` is a POSIX TZ string (`EST5EDT,M3.2.0,M11.1.0`,
 `GMT0BST,M3.5.0/1,M10.5.0`). Note the sign convention is inverted from UTC
 offsets: `PST8PDT` means UTC-8. `GET /status` reports the clock, so "is it
 synced" is answerable without looking at the glass. Nothing else in the app
