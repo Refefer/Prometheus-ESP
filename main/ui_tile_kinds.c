@@ -151,6 +151,32 @@ static void chart_fit_axis(chart_priv_t *p)
     lv_obj_set_x(p->cap, gutter);
 }
 
+/*
+ * How many points make TILE_CHART_SPAN_S at this poll interval, bounded by
+ * what a tile keeps. The caption is written from the result rather than
+ * from the intent, so a poll too fast for the cap reads "last 200 s" and
+ * not a ten minutes the plot does not contain.
+ */
+static int chart_points_for(uint16_t interval_s)
+{
+    if (interval_s == 0) interval_s = 10;
+    int n = TILE_CHART_SPAN_S / interval_s;
+    if (n > TILE_HIST_MAX) n = TILE_HIST_MAX;
+    if (n < 2) n = 2;
+    return n;
+}
+
+static void chart_caption(chart_priv_t *p, int points, uint16_t interval_s)
+{
+    if (interval_s == 0) interval_s = 10;
+    int span = points * (int)interval_s;
+    if (span >= 60 && (span % 60 == 0 || span >= 540)) {
+        label_set_fmt_if_changed(p->cap, "last %d min", (span + 30) / 60);
+    } else {
+        label_set_fmt_if_changed(p->cap, "last %d s", span);
+    }
+}
+
 /* Refill the chart from the tile's history, rescaling if needed. */
 static void chart_sync(tile_inst_t *t, chart_priv_t *p, int points)
 {
@@ -424,7 +450,7 @@ static void chartt_build(tile_inst_t *t, lv_obj_t *body)
     lv_obj_add_event_cb(p->chart, chart_tick_cb, LV_EVENT_DRAW_PART_BEGIN, t);
 
     p->cap = make_label(body, FONT_XS, COL_DIM);
-    lv_label_set_text(p->cap, "last 10 min");
+    lv_label_set_text(p->cap, "");      /* written by the first update */
     lv_obj_set_pos(p->cap, 0, h - CAP_H + 1);
 
     /* Placed with a starting gutter; the first range fits it properly. */
@@ -456,7 +482,9 @@ static void chartt_update(tile_inst_t *t, const tile_data_t *d)
     label_set_if_changed(p->suf, suf_text(d));
     lv_obj_align_to(p->suf, p->val, LV_ALIGN_OUT_RIGHT_BOTTOM, 8, -8);
 
-    chart_sync(t, p, TILE_HIST_MAX);
+    int points = chart_points_for(d->interval_s);
+    chart_caption(p, points, d->interval_s);
+    chart_sync(t, p, points);
 }
 
 const tile_vt_t tile_chart_vt = {

@@ -1105,8 +1105,7 @@ static bool reload_endpoints(const config_t *c)
         ep->id = ce->id;
         strncpy(ep->url, ce->url, sizeof(ep->url) - 1);
         ep->url_hash   = url_hash(ep->url);
-        ep->interval_s = ce->poll_s ? ce->poll_s
-                       : (c->device.poll_default_s ? c->device.poll_default_s : 10);
+        ep->interval_s = cfg_endpoint_interval_s(c, ce);
         ep->timeout_ms = ce->timeout_ms ? ce->timeout_ms : 8000;
         ep->next_due_ms = now;
         ep->retargeted  = true;

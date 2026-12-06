@@ -200,6 +200,19 @@ typedef struct {
     char           active_layout[CFG_LAYOUT_NAME_MAX];
 } config_t;
 
+/*
+ * How often an endpoint is actually scraped: its own poll_s, else the
+ * device default, else 10. The poller schedules by this and a chart labels
+ * its time axis by it, so the two cannot disagree about what a point is
+ * worth.
+ */
+static inline uint16_t cfg_endpoint_interval_s(const config_t *c,
+                                               const cfg_endpoint_t *e)
+{
+    if (e && e->poll_s) return e->poll_s;
+    return (c && c->device.poll_default_s) ? c->device.poll_default_s : 10;
+}
+
 /* Load at boot: config.json, then config.bak, then factory defaults.
  * Returns ESP_OK only when a stored file was read -- a defaults fallback is
  * reported so the UI can say so rather than silently starting empty. */
