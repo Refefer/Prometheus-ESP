@@ -64,6 +64,9 @@ typedef struct {
     /* Changes only when the reading is new; history is appended per seq, not
      * per repaint, so one reading is never plotted twice. */
     uint32_t    seq;
+    /* Seconds between readings: the endpoint's poll interval. History is one
+     * point per reading, so this is what a point is worth on a time axis. */
+    uint16_t    interval_s;
     bool        restarted;
     float       value;        /* for charts and ranges */
     const char *num;          /* formatted, digits-only when numeric_only */
@@ -103,7 +106,10 @@ typedef struct {
     void (*destroy)(tile_inst_t *t);
 } tile_vt_t;
 
-#define TILE_HIST_MAX 120       /* 10 minutes at a 5s poll */
+/* A chart draws TILE_CHART_SPAN_S of history, which is span/interval points;
+ * the cap is what bounds that at fast polls. 200 is ten minutes at 3s. */
+#define TILE_HIST_MAX     200
+#define TILE_CHART_SPAN_S 600
 
 struct tile_inst {
     const tile_vt_t   *vt;
@@ -116,6 +122,7 @@ struct tile_inst {
      * ever need it. */
     float     hist[TILE_HIST_MAX];
     uint16_t  hist_n;
+    uint16_t  hist_interval_s;  /* spacing of the points in hist; 0 = none yet */
     uint32_t  last_seq;       /* seq of the newest reading in hist */
     severity_t last_sev;
 };

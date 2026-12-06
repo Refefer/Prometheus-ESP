@@ -189,6 +189,16 @@ void tile_update(tile_inst_t *t, const tile_data_t *d)
 {
     if (t == NULL || d == NULL) return;
 
+    /*
+     * Points are spaced one poll apart and nothing records when each was
+     * taken, so a changed interval makes the old ones lie about their age.
+     * Starting over is the same answer a changed selector gets.
+     */
+    if (d->interval_s && d->interval_s != t->hist_interval_s) {
+        if (t->hist_interval_s) t->hist_n = 0;
+        t->hist_interval_s = d->interval_s;
+    }
+
     if (d->state == MS_OK && isfinite(d->value) && d->seq != t->last_seq) {
         t->last_seq = d->seq;
         if (t->hist_n < TILE_HIST_MAX) {

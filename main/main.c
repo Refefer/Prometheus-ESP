@@ -279,6 +279,7 @@ typedef struct {
     /* The reading the newest point came from, so the repaint that follows a
      * rebuild does not plot it a second time. */
     uint32_t last_seq;
+    uint16_t interval_s;      /* spacing of v[], so a rebuild cannot launder it */
     float    v[TILE_HIST_MAX];
 } hist_keep_t;
 static hist_keep_t s_keep[CFG_MAX_PANELS];
@@ -297,6 +298,7 @@ static void hist_stash(const tile_inst_t *t, const tile_spec_t *sp)
     slot->data_fp  = sp->data_fp;
     slot->n        = t->hist_n;
     slot->last_seq = t->last_seq;
+    slot->interval_s = t->hist_interval_s;
     memcpy(slot->v, t->hist, sizeof(float) * t->hist_n);
 }
 
@@ -311,6 +313,7 @@ static void hist_apply(tile_inst_t *t, const tile_spec_t *sp)
         if (s_keep[i].data_fp != sp->data_fp) return;   /* different series now */
         t->hist_n   = s_keep[i].n;
         t->last_seq = s_keep[i].last_seq;
+        t->hist_interval_s = s_keep[i].interval_s;
         memcpy(t->hist, s_keep[i].v, sizeof(float) * s_keep[i].n);
         s_hist_kept++;
         return;
@@ -945,9 +948,12 @@ static void dashboard_tick(lv_timer_t *timer)
             /* No slot yet: the poller rebuilds on its next cycle, and the
              * tile keeps what it last showed rather than flashing empty. */
             if (m == NULL) continue;
+            const cfg_endpoint_t *tep = config_endpoint_by_id(
+                config_screen_ep_for(s_specs[t].screen));
             tile_data_t d = {
                 .state        = (metric_state_t)m->state,
                 .seq          = m->seq,
+                .interval_s   = cfg_endpoint_interval_s(config_get(), tep),
                 .restarted    = m->restarted,
                 .value        = m->value,
                 .num          = m->num,
