@@ -280,9 +280,11 @@ typedef struct {
      * rebuild does not plot it a second time. */
     uint32_t last_seq;
     uint16_t interval_s;      /* spacing of v[], so a rebuild cannot launder it */
+    uint32_t stamp;           /* when it was stashed, for eviction */
     float    v[TILE_HIST_MAX];
 } hist_keep_t;
 static hist_keep_t s_keep[CFG_MAX_PANELS];
+static uint32_t    s_keep_stamp;
 
 static void hist_stash(const tile_inst_t *t, const tile_spec_t *sp)
 {
@@ -292,7 +294,15 @@ static void hist_stash(const tile_inst_t *t, const tile_spec_t *sp)
         if (s_keep[i].used && s_keep[i].panel_id == sp->panel_id) { slot = &s_keep[i]; break; }
         if (!s_keep[i].used && slot == NULL) slot = &s_keep[i];
     }
-    if (slot == NULL) slot = &s_keep[0];      /* full: the oldest loses */
+    if (slot == NULL) {
+        /* Full: the one stashed longest ago loses -- which takes knowing
+         * which that is. This used to be slot 0, whoever held it. */
+        slot = &s_keep[0];
+        for (int i = 1; i < CFG_MAX_PANELS; i++) {
+            if ((int32_t)(s_keep[i].stamp - slot->stamp) < 0) slot = &s_keep[i];
+        }
+    }
+    slot->stamp    = ++s_keep_stamp;
     slot->used     = true;
     slot->panel_id = sp->panel_id;
     slot->data_fp  = sp->data_fp;
@@ -1021,6 +1031,14 @@ static void dashboard_tick(lv_timer_t *timer)
 
 /* -------------------------------------------------------------------- main */
 
+static void good_boot_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(30000));
+    config_mark_good_boot();
+    vTaskDelete(NULL);
+}
+
 void app_main(void)
 {
     /* First thing in the log after any spontaneous restart: why it happened
@@ -1088,6 +1106,11 @@ void app_main(void)
     if (webcfg_start() != ESP_OK) {
         ESP_LOGW(TAG, "config endpoint unavailable");
     }
+
+    /* The backup config.bak is what a boot falls back to, and until this was
+     * called from somewhere it was never written. Late enough that the UI is
+     * up and the config it holds has run without taking the device down. */
+    xTaskCreate(good_boot_task, "cfg_bak", 4096, NULL, 2, NULL);
 
     ESP_LOGI(TAG, "boot complete: SRAM %u KB free, PSRAM %u KB free",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),

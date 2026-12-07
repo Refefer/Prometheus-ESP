@@ -80,9 +80,30 @@ int timekeep_zone_index(const char *tz)
     return -1;
 }
 
+bool timekeep_tz_ok(const char *tz)
+{
+    if (tz == NULL || tz[0] == '\0') return false;
+    for (const char *p = tz; *p; p++) {
+        char ch = *p;
+        bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') ||
+                  ch == '+' || ch == '-' || ch == ',' || ch == '.' ||
+                  ch == '/' || ch == ':' || ch == '<' || ch == '>' || ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 void timekeep_set_tz(const char *tz)
 {
-    setenv("TZ", (tz && tz[0]) ? tz : "UTC0", 1);
+    /* Unchanged is the common case by far -- the dashboard re-applies the
+     * configured zone on every config generation -- and setenv allocates. */
+    static char applied[48];
+    const char *want = timekeep_tz_ok(tz) ? tz : "UTC0";
+    if (strncmp(applied, want, sizeof(applied)) == 0) return;
+    strncpy(applied, want, sizeof(applied) - 1);
+    applied[sizeof(applied) - 1] = '\0';
+    setenv("TZ", applied, 1);
     tzset();
 }
 
@@ -131,6 +152,19 @@ void timekeep_now(char *time_out, size_t tcap, char *date_out, size_t dcap)
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
-    if (time_out && tcap) strftime(time_out, tcap, "%H:%M", &tm);
-    if (date_out && dcap) strftime(date_out, dcap, "%a %-d %b", &tm);
+    if (time_out && tcap && strftime(time_out, tcap, "%H:%M", &tm) == 0) {
+        time_out[0] = '\0';
+    }
+    /*
+     * "Mon 6 Sep", assembled by hand. The obvious "%a %-d %b" does not work:
+     * newlib's strftime has no '-' flag, fails the whole conversion, and
+     * leaves the buffer without a terminator -- the header showed no date at
+     * all. Each piece here is a conversion newlib does have.
+     */
+    if (date_out && dcap) {
+        char wd[8] = "", mo[8] = "";
+        strftime(wd, sizeof(wd), "%a", &tm);
+        strftime(mo, sizeof(mo), "%b", &tm);
+        snprintf(date_out, dcap, "%s %d %s", wd, tm.tm_mday, mo);
+    }
 }

@@ -1,9 +1,12 @@
 #include "config.h"
 #include "prom_ident.h"
 #include "storage.h"
+#include "lvgl_port.h"
+#include "timekeep.h"
 #include "ui_layout.h"
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "lvgl.h"
 
@@ -26,6 +29,19 @@ static const char *TAG = "config";
 #define PATH_CUR  STORAGE_CFG_PATH "/config.json"
 #define PATH_NEW  STORAGE_CFG_PATH "/config.new"
 #define PATH_BAK  STORAGE_CFG_PATH "/config.bak"
+#define PATH_BAKN STORAGE_CFG_PATH "/config.bak.new"
+
+/*
+ * Data-layer buffers go to PSRAM by name. Bare malloc sends anything under
+ * 4KB to internal SRAM (CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL), and a typical
+ * config.json is under 4KB -- so the scarce heap was where it was read.
+ * Falls back to wherever there is room rather than failing a load.
+ */
+static void *cfg_alloc(size_t n)
+{
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : malloc(n);
+}
 
 static config_t    s_cfg;
 static uint32_t    s_generation;
@@ -116,7 +132,10 @@ static const enum_name_t k_ops[] = {
  * LVGL task -- and the first error wins so the message names the first thing
  * wrong rather than the last.
  */
-typedef struct { char *msg; size_t cap; bool bad; } parse_err_t;
+/* `lenient` is a file from flash: what a push is refused for is repaired or
+ * dropped with a log line instead, because refusing the file costs the user
+ * everything else in it. */
+typedef struct { char *msg; size_t cap; bool bad; bool lenient; } parse_err_t;
 
 static void perr(parse_err_t *pe, const char *fmt, ...)
 {
@@ -272,22 +291,22 @@ static void write_float(FILE *f, float v)
 
 /* The presentation half -- screens and panels -- shared by config.json and
  * every layout file, so the two can never drift apart. */
-static void write_presentation(FILE *f)
+static void write_presentation(FILE *f, const config_t *c)
 {
     fputs("  \"screens\": [\n", f);
-    for (int i = 0; i < s_cfg.n_screens; i++) {
+    for (int i = 0; i < c->n_screens; i++) {
         fputs("    { \"title\": ", f);
-        write_escaped(f, s_cfg.screens[i].title);
+        write_escaped(f, c->screens[i].title);
         fprintf(f, ", \"pinned\": %s, \"ep\": %u }%s\n",
-                s_cfg.screens[i].pinned ? "true" : "false",
-                (unsigned)s_cfg.screens[i].ep_id,
-                i + 1 < s_cfg.n_screens ? "," : "");
+                c->screens[i].pinned ? "true" : "false",
+                (unsigned)c->screens[i].ep_id,
+                i + 1 < c->n_screens ? "," : "");
     }
     fputs("  ],\n", f);
 
     fputs("  \"panels\": [\n", f);
-    for (int i = 0; i < s_cfg.n_panels; i++) {
-        const cfg_panel_t *p = &s_cfg.panels[i];
+    for (int i = 0; i < c->n_panels; i++) {
+        const cfg_panel_t *p = &c->panels[i];
         fprintf(f, "    { \"id\": %u", (unsigned)p->id);
         fputs(", \"title\": ", f);
         write_escaped(f, p->title);
@@ -328,12 +347,12 @@ static void write_presentation(FILE *f)
                 p->lower_is_worse ? "true" : "false",
                 (unsigned)p->screen, (unsigned)p->col, (unsigned)p->row,
                 (unsigned)p->w, (unsigned)p->h,
-                i + 1 < s_cfg.n_panels ? "," : "");
+                i + 1 < c->n_panels ? "," : "");
     }
     fputs("  ]\n", f);
 }
 
-static esp_err_t write_config(const char *path)
+static esp_err_t write_config(const char *path, const config_t *c)
 {
     FILE *f = fopen(path, "wb");
     if (f == NULL) {
@@ -341,24 +360,24 @@ static esp_err_t write_config(const char *path)
         return ESP_FAIL;
     }
 
-    fprintf(f, "{\n  \"schema\": %u,\n", (unsigned)s_cfg.schema);
-    fprintf(f, "  \"next_id\": %u,\n", (unsigned)s_cfg.next_id);
+    fprintf(f, "{\n  \"schema\": %u,\n", (unsigned)c->schema);
+    fprintf(f, "  \"next_id\": %u,\n", (unsigned)c->next_id);
     fputs("  \"active_layout\": ", f);
-    write_escaped(f, s_cfg.active_layout);
+    write_escaped(f, c->active_layout);
     fputs(",\n", f);
 
     fputs("  \"device\": { \"theme\": ", f);
-    write_escaped(f, s_cfg.device.theme);
-    fputs(", \"tz\": ", f); write_escaped(f, s_cfg.device.tz);
+    write_escaped(f, c->device.theme);
+    fputs(", \"tz\": ", f); write_escaped(f, c->device.tz);
     fprintf(f, ", \"poll_default_s\": %u, \"rotate_enabled\": %s,"
                " \"rotate_dwell_s\": %u },\n",
-            (unsigned)s_cfg.device.poll_default_s,
-            s_cfg.device.rotate_enabled ? "true" : "false",
-            (unsigned)s_cfg.device.rotate_dwell_s);
+            (unsigned)c->device.poll_default_s,
+            c->device.rotate_enabled ? "true" : "false",
+            (unsigned)c->device.rotate_dwell_s);
 
     fputs("  \"endpoints\": [\n", f);
-    for (int i = 0; i < s_cfg.n_endpoints; i++) {
-        const cfg_endpoint_t *e = &s_cfg.endpoints[i];
+    for (int i = 0; i < c->n_endpoints; i++) {
+        const cfg_endpoint_t *e = &c->endpoints[i];
         fprintf(f, "    { \"id\": %u, \"name\": ", (unsigned)e->id);
         write_escaped(f, e->name);
         fputs(", \"kind\": ", f);
@@ -370,19 +389,22 @@ static esp_err_t write_config(const char *path)
                 (unsigned)e->poll_s, (unsigned)e->timeout_ms, (unsigned)e->auth,
                 e->insecure_tls ? "true" : "false",
                 e->enabled ? "true" : "false",
-                i + 1 < s_cfg.n_endpoints ? "," : "");
+                i + 1 < c->n_endpoints ? "," : "");
     }
     fputs("  ],\n", f);
 
-    write_presentation(f);
+    write_presentation(f, c);
     fputs("}\n", f);
 
     /* fflush + fsync before close: rename is only atomic with respect to data
      * that has actually reached the medium. */
     if (fflush(f) != 0) { fclose(f); return ESP_FAIL; }
+    /* ferror as well: a full partition shows up on some earlier fprintf, and
+     * renaming a short file over a good one is the one outcome to avoid. */
+    bool bad = ferror(f) != 0;
     fsync(fileno(f));
-    fclose(f);
-    return ESP_OK;
+    if (fclose(f) != 0) bad = true;
+    return bad ? ESP_FAIL : ESP_OK;
 }
 
 /*
@@ -400,6 +422,37 @@ static esp_err_t write_config(const char *path)
 static volatile bool s_writing;
 static SemaphoreHandle_t s_write_mux;
 
+/*
+ * The live config belongs to the LVGL lock.
+ *
+ * Nearly everything that reads or edits it is UI code already running under
+ * that lock, so it is the one lock that covers them without touching every
+ * call site. The three things that are not -- the HTTP task replacing the
+ * whole struct, the poller rebuilding its watch list from it, and the writer
+ * serialising it -- take it through these. Before this, a 13KB struct copy on
+ * one task could be read half-done on another, and the poller would latch a
+ * watch list built from the torn halves until the next edit.
+ */
+void config_lock(void)   { lvgl_port_lock(-1); }
+void config_unlock(void) { lvgl_port_unlock(); }
+
+/*
+ * A private copy to serialise, with the generation it was taken at. Writing
+ * takes tens of milliseconds of flash time; holding the lock for that would
+ * stall rendering, and not holding it would write whatever the UI was
+ * halfway through changing.
+ */
+static config_t *snapshot_cfg(uint32_t *gen)
+{
+    config_t *c = cfg_alloc(sizeof(config_t));
+    if (c == NULL) return NULL;
+    config_lock();
+    *c = s_cfg;
+    if (gen) *gen = s_generation;
+    config_unlock();
+    return c;
+}
+
 esp_err_t config_flush_sync(void)
 {
     if (!storage_cfg_ready()) return ESP_ERR_INVALID_STATE;
@@ -408,7 +461,10 @@ esp_err_t config_flush_sync(void)
         return ESP_ERR_TIMEOUT;
     }
 
-    esp_err_t err = write_config(PATH_NEW);
+    uint32_t gen = 0;
+    config_t *snap = snapshot_cfg(&gen);
+    esp_err_t err = snap ? write_config(PATH_NEW, snap) : ESP_ERR_NO_MEM;
+    if (err != ESP_OK) remove(PATH_NEW);
     if (err == ESP_OK) {
         /* LittleFS rename is atomic over an existing file: a power cut yields
          * either the whole old file or the whole new one, never a torn one. */
@@ -417,12 +473,16 @@ esp_err_t config_flush_sync(void)
             remove(PATH_NEW);
             err = ESP_FAIL;
         } else {
-            s_dirty = false;
+            /* Only clean if nothing changed while this was writing: an edit
+             * that landed after the snapshot is not on flash, and clearing
+             * the flag regardless would leave it there until the next one. */
+            if (s_generation == gen) s_dirty = false;
             ESP_LOGI(TAG, "saved (%u endpoints, %u panels, %u screens)",
-                     (unsigned)s_cfg.n_endpoints, (unsigned)s_cfg.n_panels,
-                     (unsigned)s_cfg.n_screens);
+                     (unsigned)snap->n_endpoints, (unsigned)snap->n_panels,
+                     (unsigned)snap->n_screens);
         }
     }
+    free(snap);
 
     if (s_write_mux) xSemaphoreGive(s_write_mux);
     return err;
@@ -469,10 +529,21 @@ void config_touch(void)
 
 /* ------------------------------------------------------------- reading */
 
-static void get_str(const cJSON *o, const char *k, char *dst, size_t cap)
+/*
+ * A value that does not fit is refused, not cut. Cutting acknowledged the
+ * document and then stored something else: a URL short of its path, a
+ * selector naming a different metric, a time zone newlib reads as UTC.
+ */
+static void get_str(const cJSON *o, const char *k, char *dst, size_t cap,
+                    parse_err_t *pe)
 {
     const cJSON *v = cJSON_GetObjectItem(o, k);
     if (cJSON_IsString(v) && v->valuestring) {
+        size_t n = strlen(v->valuestring);
+        if (n >= cap) {
+            perr(pe, "\"%s\" is %u characters; the limit is %u", k,
+                 (unsigned)n, (unsigned)(cap - 1));
+        }
         strncpy(dst, v->valuestring, cap - 1);
         dst[cap - 1] = '\0';
     }
@@ -494,6 +565,32 @@ static float get_float(const cJSON *o, const char *k)
 {
     const cJSON *v = cJSON_GetObjectItem(o, k);
     return cJSON_IsNumber(v) ? (float)v->valuedouble : NAN;  /* null => unset */
+}
+
+/*
+ * An id from the document, or the next free one when it gives none. The
+ * counter only moves when it is used, and never hands out 0, which means "no
+ * endpoint" everywhere an id is compared.
+ */
+static uint16_t take_id(config_t *cfg)
+{
+    if (cfg->next_id == 0) cfg->next_id = 1;
+    uint16_t id = cfg->next_id++;
+    if (cfg->next_id == 0) cfg->next_id = 1;
+    return id;
+}
+
+static uint16_t doc_id(const cJSON *it, config_t *cfg, parse_err_t *pe,
+                       const char *what)
+{
+    const cJSON *v = cJSON_GetObjectItem(it, "id");
+    if (!cJSON_IsNumber(v)) return take_id(cfg);
+    if (v->valuedouble < 1 || v->valuedouble > 65535) {
+        perr(pe, "%s id %g is out of range; ids are 1 to 65535", what,
+             v->valuedouble);
+        return take_id(cfg);
+    }
+    return (uint16_t)v->valuedouble;
 }
 
 /*
@@ -567,16 +664,17 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
         }
         set_defaults_into(cfg);
         cfg->schema  = (uint16_t)schema;
-        cfg->next_id = (uint16_t)get_int(root, "next_id", 1);
+        int nid = get_int(root, "next_id", 1);
+        cfg->next_id = (nid >= 1 && nid <= 65535) ? (uint16_t)nid : 1;
         get_str(root, "active_layout", cfg->active_layout,
-                sizeof(cfg->active_layout));
+                sizeof(cfg->active_layout), pe);
     }
 
     const cJSON *d = full ? cJSON_GetObjectItem(root, "device") : NULL;
     if (cJSON_IsObject(d)) {
         check_keys(d, k_keys_device, pe, "device");
-        get_str(d, "theme", cfg->device.theme, sizeof(cfg->device.theme));
-        get_str(d, "tz", cfg->device.tz, sizeof(cfg->device.tz));
+        get_str(d, "theme", cfg->device.theme, sizeof(cfg->device.theme), pe);
+        get_str(d, "tz", cfg->device.tz, sizeof(cfg->device.tz), pe);
         cfg->device.poll_default_s = (uint16_t)get_int(d, "poll_default_s", 10);
         cfg->device.rotate_enabled = get_bool(d, "rotate_enabled", false);
         cfg->device.rotate_dwell_s = (uint16_t)get_int(d, "rotate_dwell_s", 20);
@@ -594,12 +692,14 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
             check_keys(it, k_keys_endpoint, pe, "endpoint");
             cfg_endpoint_t *e = &cfg->endpoints[cfg->n_endpoints];
             memset(e, 0, sizeof(*e));
-            e->id = (uint16_t)get_int(it, "id", cfg->next_id++);
-            get_str(it, "name", e->name, sizeof(e->name));
+            e->id = doc_id(it, cfg, pe, "endpoint");
+            get_str(it, "name", e->name, sizeof(e->name), pe);
             char kind[12] = "text";
-            get_str(it, "kind", kind, sizeof(kind));
-            e->kind = strcmp(kind, "promapi") == 0 ? EP_PROMAPI : EP_TEXT;
-            get_str(it, "url", e->url, sizeof(e->url));
+            get_str(it, "kind", kind, sizeof(kind), pe);
+            if (strcmp(kind, "promapi") == 0)   e->kind = EP_PROMAPI;
+            else if (strcmp(kind, "text") == 0) e->kind = EP_TEXT;
+            else perr(pe, "endpoint kind \"%s\" is not one of: text", kind);
+            get_str(it, "url", e->url, sizeof(e->url), pe);
             e->poll_s       = (uint16_t)get_int(it, "poll_s", 0);
             e->timeout_ms   = (uint16_t)get_int(it, "timeout_ms", 8000);
             e->auth         = (auth_kind_t)get_int(it, "auth", AUTH_NONE);
@@ -630,7 +730,7 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
             check_keys(it, k_keys_screen, pe, "screen");
             cfg_screen_t *sc = &cfg->screens[cfg->n_screens++];
             memset(sc, 0, sizeof(*sc));
-            get_str(it, "title", sc->title, sizeof(sc->title));
+            get_str(it, "title", sc->title, sizeof(sc->title), pe);
             sc->pinned = get_bool(it, "pinned", false);
             const cJSON *ep = cJSON_GetObjectItem(it, "ep");
             if (cJSON_IsNumber(ep)) {
@@ -654,13 +754,13 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
             check_keys(it, k_keys_panel, pe, "panel");
             cfg_panel_t *p = &cfg->panels[cfg->n_panels];
             memset(p, 0, sizeof(*p));
-            p->id    = (uint16_t)get_int(it, "id", cfg->next_id++);
+            p->id    = doc_id(it, cfg, pe, "panel");
             const cJSON *pep = cJSON_GetObjectItem(it, "ep");
             pan_has_ep[cfg->n_panels] = cJSON_IsNumber(pep);
             pan_ep[cfg->n_panels] = cJSON_IsNumber(pep) ? (uint16_t)pep->valuedouble : 0;
-            get_str(it, "sel", p->sel, sizeof(p->sel));
-            get_str(it, "title", p->title, sizeof(p->title));
-            get_str(it, "unit", p->unit, sizeof(p->unit));
+            get_str(it, "sel", p->sel, sizeof(p->sel), pe);
+            get_str(it, "title", p->title, sizeof(p->title), pe);
+            get_str(it, "unit", p->unit, sizeof(p->unit), pe);
 
             /* Named in every message from here down, because "panel 3" means
              * counting array entries and "Decode TPS" does not. */
@@ -683,7 +783,7 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
                     check_keys(tit, k_keys_term, pe, where);
                     cfg_term_t *tm = &p->terms[p->n_terms];
                     memset(tm, 0, sizeof(*tm));
-                    get_str(tit, "sel", tm->sel, sizeof(tm->sel));
+                    get_str(tit, "sel", tm->sel, sizeof(tm->sel), pe);
                     tm->reduce = (uint8_t)name_to_enum_ck(tit, "reduce", k_reduces, RED_SUM, pe, where);
                     tm->agg    = (uint8_t)name_to_enum_ck(tit, "agg", k_aggs, AGG_LAST, pe, where);
                     tm->window_s = (uint16_t)get_int(tit, "window_s", 0);
@@ -699,7 +799,7 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
                  */
                 cfg_term_t *a = &p->terms[0];
                 memset(a, 0, sizeof(*a));
-                get_str(it, "sel", a->sel, sizeof(a->sel));
+                get_str(it, "sel", a->sel, sizeof(a->sel), pe);
                 a->reduce   = RED_FIRST;   /* what schema 1 actually did */
                 a->agg      = (uint8_t)name_to_enum_ck(it, "agg", k_aggs, AGG_LAST, pe, where);
                 a->window_s = (uint16_t)get_int(it, "window_s", 0);
@@ -708,7 +808,7 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
                 if (a->sel[0]) p->n_terms = 1;
 
                 char selb[CFG_SEL_MAX] = "";
-                get_str(it, "sel_b", selb, sizeof(selb));
+                get_str(it, "sel_b", selb, sizeof(selb), pe);
                 if (selb[0] && p->n_terms == 1) {
                     cfg_term_t *b = &p->terms[1];
                     *b = *a;
@@ -723,8 +823,8 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
             p->multi          = get_bool(it, "multi", false);
             p->scale = (int8_t)name_to_enum_ck(it, "scale", k_scales, FMT_PIN_AUTO, pe, where);
             p->group = get_bool(it, "group", false);
-            get_str(it, "prefix", p->prefix, sizeof(p->prefix));
-            get_str(it, "suffix", p->suffix, sizeof(p->suffix));
+            get_str(it, "prefix", p->prefix, sizeof(p->prefix), pe);
+            get_str(it, "suffix", p->suffix, sizeof(p->suffix), pe);
             p->ramp = (uint8_t)name_to_enum_ck(it, "ramp", k_ramps, RAMP_NONE, pe, where);
             p->lower_is_worse = get_bool(it, "lower_is_worse", false);
             p->screen = (uint8_t)get_int(it, "screen", 0);
@@ -732,9 +832,19 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
             p->row = (uint8_t)get_int(it, "row", 0);
             p->w   = (uint8_t)get_int(it, "w", 1);
             p->h   = (uint8_t)get_int(it, "h", 1);
+            /* Stored as what it means: 0 has always been read as 1, and the
+             * one function that forgot placed a tile covering no cell. */
+            if (p->w == 0) p->w = 1;
+            if (p->h == 0) p->h = 1;
             if (p->n_terms > 0) {
                 strncpy(p->sel, p->terms[0].sel, sizeof(p->sel) - 1);
                 cfg->n_panels++;
+            } else if (pe && pe->lenient) {
+                /* Said aloud. A tile with no metric chosen is not kept, and
+                 * dropping it in silence made it look like a lost save. */
+                ESP_LOGW(TAG, "%s has no selector; not loaded", where);
+            } else {
+                perr(pe, "%s has no terms", where);
             }
         }
     }
@@ -756,6 +866,56 @@ static bool parse_into_partial(config_t *cfg, const char *json, size_t len,
     return parse_into_ex(cfg, json, len, false, pe);
 }
 
+/*
+ * Make a stored file safe to run, without refusing it.
+ *
+ * A push is validated whole and rejected with a reason; a file on flash gets
+ * neither a reader for the reason nor a second chance, and refusing it would
+ * throw away every hand-placed tile because one field is off. So the things
+ * a push would refuse, and that do actual harm when loaded, are put right
+ * here and logged: a dwell of 0 paged the screen every 250ms, and a panel on
+ * a screen that does not exist or past the edge of the grid is dropped.
+ */
+static void repair_loaded(config_t *c)
+{
+    if (c->device.rotate_dwell_s < 5 || c->device.rotate_dwell_s > 3600) {
+        ESP_LOGW(TAG, "rotate_dwell_s %u is outside 5-3600; using 20",
+                 (unsigned)c->device.rotate_dwell_s);
+        c->device.rotate_dwell_s = 20;
+    }
+    if (!timekeep_tz_ok(c->device.tz)) {
+        ESP_LOGW(TAG, "time zone is not a POSIX TZ string; using UTC0");
+        strncpy(c->device.tz, "UTC0", sizeof(c->device.tz) - 1);
+    }
+    if (c->n_screens == 0) {
+        c->n_screens = 1;
+        memset(&c->screens[0], 0, sizeof(c->screens[0]));
+        strncpy(c->screens[0].title, "Home", sizeof(c->screens[0].title) - 1);
+        c->screens[0].ep_id = c->n_endpoints ? c->endpoints[0].id : 0;
+    }
+
+    int keep = 0;
+    for (int i = 0; i < c->n_panels; i++) {
+        cfg_panel_t *p = &c->panels[i];
+        bool off = p->screen >= c->n_screens ||
+                   p->col + p->w > GRID_COLS || p->row + p->h > GRID_ROWS;
+        if (off) {
+            ESP_LOGW(TAG, "panel %u is off the grid or on a missing screen; "
+                          "dropped", (unsigned)p->id);
+            continue;
+        }
+        if (!isnan(p->vmin) && !isnan(p->vmax) && p->vmin >= p->vmax) {
+            p->vmin = p->vmax = NAN;
+        }
+        for (int k = 0; k < p->n_terms; k++) {
+            if (p->terms[k].q < 0.0f || p->terms[k].q > 1.0f) p->terms[k].q = 0.0f;
+        }
+        if (keep != i) c->panels[keep] = *p;
+        keep++;
+    }
+    c->n_panels = (uint8_t)keep;
+}
+
 static bool load_file(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -766,16 +926,17 @@ static bool load_file(const char *path)
     fseek(f, 0, SEEK_SET);
     if (n <= 0 || n > 256 * 1024) { fclose(f); return false; }
 
-    char *buf = malloc((size_t)n + 1);
+    char *buf = cfg_alloc((size_t)n + 1);
     if (buf == NULL) { fclose(f); return false; }
     size_t rd = fread(buf, 1, (size_t)n, f);
     fclose(f);
     buf[rd] = '\0';
 
     char why[CFG_ERR_MAX] = "";
-    parse_err_t pe = { why, sizeof(why), false };
+    parse_err_t pe = { why, sizeof(why), false, true };
     bool ok = parse_into(&s_cfg, buf, rd, &pe);
     free(buf);
+    if (ok) repair_loaded(&s_cfg);
     if (ok) ESP_LOGI(TAG, "loaded %s (%u bytes)", path, (unsigned)rd);
     else    ESP_LOGW(TAG, "%s rejected: %s", path, why[0] ? why : "unparseable");
     return ok;
@@ -839,8 +1000,20 @@ void config_mark_good_boot(void)
 {
     if (!storage_cfg_ready() || s_was_reset) return;
     /* Only after the UI is up and the config has proven loadable, so the
-     * backup is a known-good-BOOT config and not merely the previous save. */
-    if (write_config(PATH_BAK) == ESP_OK) ESP_LOGD(TAG, "backup refreshed");
+     * backup is a known-good-BOOT config and not merely the previous save.
+     * Staged and renamed like the primary: a power cut mid-write must not
+     * cost the backup that exists for exactly that. */
+    config_t *snap = snapshot_cfg(NULL);
+    if (snap == NULL) return;
+    if (s_write_mux) xSemaphoreTake(s_write_mux, portMAX_DELAY);
+    if (write_config(PATH_BAKN, snap) == ESP_OK && rename(PATH_BAKN, PATH_BAK) == 0) {
+        ESP_LOGI(TAG, "backup refreshed");
+    } else {
+        remove(PATH_BAKN);
+        ESP_LOGW(TAG, "backup not refreshed");
+    }
+    if (s_write_mux) xSemaphoreGive(s_write_mux);
+    free(snap);
 }
 
 /*
@@ -852,6 +1025,71 @@ static void panel_where(const cfg_panel_t *p, int i, char *out, size_t cap)
 {
     if (p->title[0]) snprintf(out, cap, "panel \"%s\"", p->title);
     else             snprintf(out, cap, "panel %d (id %u)", i, (unsigned)p->id);
+}
+
+/*
+ * What a pushed document is held to beyond its shape. Kept apart from
+ * validate() because that also runs when a stored layout is applied over the
+ * live config, and a rule added here must not stop a layout switching on a
+ * device whose endpoints were saved before the rule existed.
+ */
+static bool validate_pushed(const config_t *c, char *err, size_t cap)
+{
+    if (!timekeep_tz_ok(c->device.tz)) {
+        snprintf(err, cap, "device.tz is not a POSIX TZ string such as UTC0 or "
+                           "EST5EDT,M3.2.0,M11.1.0");
+        return false;
+    }
+
+    for (int e = 0; e < c->n_endpoints; e++) {
+        const cfg_endpoint_t *ep = &c->endpoints[e];
+        /*
+         * What this build cannot do is refused rather than stored. Each of
+         * these used to be accepted, written back and then ignored, so the
+         * panel reported "TLS" or "no metrics found" at a setting that looked
+         * honoured.
+         */
+        if (ep->kind == EP_PROMAPI) {
+            snprintf(err, cap, "endpoint %u: kind \"promapi\" is not built; "
+                               "this firmware reads a /metrics text exposition",
+                     (unsigned)ep->id);
+            return false;
+        }
+        if (ep->insecure_tls) {
+            snprintf(err, cap, "endpoint %u: insecure_tls is not available; "
+                               "certificates are always verified against the "
+                               "built-in CA bundle", (unsigned)ep->id);
+            return false;
+        }
+        if (ep->auth != AUTH_NONE && ep->auth != AUTH_BEARER &&
+            ep->auth != AUTH_BASIC) {
+            snprintf(err, cap, "endpoint %u: auth is %d; it is 0 (none), "
+                               "1 (Bearer) or 2 (Basic)",
+                     (unsigned)ep->id, (int)ep->auth);
+            return false;
+        }
+        if (strncmp(ep->url, "http://", 7) != 0 &&
+            strncmp(ep->url, "https://", 8) != 0) {
+            snprintf(err, cap, "endpoint %u: the url must start with http:// "
+                               "or https://", (unsigned)ep->id);
+            return false;
+        }
+        /* user:password@host puts a credential in config.json and in every
+         * scrape's log line -- the two places secrets are kept out of. */
+        {
+            const char *host = strstr(ep->url, "://") + 3;
+            const char *end  = host + strcspn(host, "/?#");
+            const char *at   = memchr(host, '@', (size_t)(end - host));
+            if (at != NULL) {
+                snprintf(err, cap, "endpoint %u: the url carries a credential "
+                                   "before '@'; set \"auth\" and POST the "
+                                   "secret to /endpoints/%u/auth instead",
+                         (unsigned)ep->id, (unsigned)ep->id);
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 static bool validate(const config_t *c, char *err, size_t cap)
@@ -872,6 +1110,10 @@ static bool validate(const config_t *c, char *err, size_t cap)
     }
 
     for (int e = 0; e < c->n_endpoints; e++) {
+        if (c->endpoints[e].id == 0) {
+            snprintf(err, cap, "endpoint id 0 is reserved; ids are 1 to 65535");
+            return false;
+        }
         for (int j = 0; j < e; j++) {
             if (c->endpoints[j].id == c->endpoints[e].id) {
                 snprintf(err, cap, "endpoint id %u is used twice",
@@ -918,6 +1160,10 @@ static bool validate(const config_t *c, char *err, size_t cap)
             snprintf(err, cap, "%s has no terms", w_);
             return false;
         }
+        if (p->id == 0) {
+            snprintf(err, cap, "%s: id 0 is reserved; ids are 1 to 65535", w_);
+            return false;
+        }
 
         /*
          * Every selector has to parse HERE.
@@ -936,7 +1182,8 @@ static bool validate(const config_t *c, char *err, size_t cap)
                                      &name, &name_len, labels, 8, &n_labels)) {
                 snprintf(err, cap, "%s term %d: cannot parse the selector "
                                    "\"%s\"; expected metric or "
-                                   "metric{label=\"value\"}",
+                                   "metric{label=\"value\"} with at most 8 "
+                                   "labels",
                          w_, k, p->terms[k].sel);
                 return false;
             }
@@ -1010,20 +1257,20 @@ esp_err_t config_apply_json(const char *json, size_t len, char *err, size_t cap)
 {
     if (err && cap) err[0] = '\0';
 
-    /* ~10KB, so the heap rather than whichever stack called us. */
-    config_t *tmp = malloc(sizeof(config_t));
+    /* ~13KB, so the heap rather than whichever stack called us. */
+    config_t *tmp = cfg_alloc(sizeof(config_t));
     if (tmp == NULL) {
         snprintf(err, cap, "out of memory");
         return ESP_ERR_NO_MEM;
     }
 
-    parse_err_t pe = { err, cap, false };
+    parse_err_t pe = { err, cap, false, false };
     if (!parse_into(tmp, json, len, &pe)) {
         if (!pe.bad) snprintf(err, cap, "could not parse the document");
         free(tmp);
         return ESP_ERR_INVALID_ARG;
     }
-    if (!validate(tmp, err, cap)) {
+    if (!validate(tmp, err, cap) || !validate_pushed(tmp, err, cap)) {
         free(tmp);
         return ESP_ERR_INVALID_ARG;
     }
@@ -1033,17 +1280,20 @@ esp_err_t config_apply_json(const char *json, size_t len, char *err, size_t cap)
      * returns "schema": 2 over screens that carry schema 3's "ep". */
     tmp->schema = CFG_SCHEMA_VERSION;
 
-    /* Whole or not at all. */
-    s_cfg = *tmp;
-    free(tmp);
-
     /*
+     * Whole or not at all, and under the lock: the copy is 13KB and three
+     * other tasks read this struct.
+     *
      * Marked dirty, not flushed. The caller decides how durable the write has
      * to be -- the HTTP handlers write synchronously so a 200 means it
      * landed -- and firing the debounced writer here as well put two writers
      * on the same staging file.
      */
+    config_lock();
+    s_cfg = *tmp;
     config_touch();
+    config_unlock();
+    free(tmp);
     return ESP_OK;
 }
 
@@ -1062,7 +1312,7 @@ void config_enum_values(const char *which, char *out, size_t cap)
     if (tab == NULL) return;
 
     size_t w = 0;
-    for (int i = 0; tab[i].name && w < cap - 24; i++) {
+    for (int i = 0; tab[i].name && w + 24 < cap; i++) {
         w += (size_t)snprintf(out + w, cap - w, "%s\"%s\"", i ? "," : "",
                               tab[i].name);
     }
@@ -1113,6 +1363,10 @@ int config_layout_list(char names[][CFG_LAYOUT_NAME_MAX], int max)
         if (len == 0 || len >= CFG_LAYOUT_NAME_MAX) continue;
         memcpy(names[n], e->d_name, len);
         names[n][len] = '\0';
+        /* Only what could be opened again: a staging file left by a save
+         * that died, or anything else dropped in the directory, is not a
+         * layout and would be a row that fails when tapped. */
+        if (!layout_name_ok(names[n])) continue;
         n++;
     }
     closedir(d);
@@ -1122,9 +1376,12 @@ int config_layout_list(char names[][CFG_LAYOUT_NAME_MAX], int max)
 bool config_layout_write_json(const char *name, FILE *f)
 {
     if (name == NULL) {              /* the live screens and panels */
+        config_t *snap = snapshot_cfg(NULL);
+        if (snap == NULL) return false;
         fputs("{\n", f);
-        write_presentation(f);
+        write_presentation(f, snap);
         fputs("}\n", f);
+        free(snap);
         return true;
     }
     if (!layout_name_ok(name)) return false;
@@ -1181,6 +1438,47 @@ int config_layout_panel_count(const char *name)
     return n;
 }
 
+/*
+ * Whether the screens and panels on display differ from the layout they were
+ * loaded from -- that is, whether switching away would lose something.
+ *
+ * Compared as text: both sides come out of write_presentation(), so an
+ * unchanged layout matches byte for byte. A layout stored by a push in some
+ * other formatting reads as changed, which errs towards keeping a copy.
+ */
+bool config_layout_unsaved(void)
+{
+    if (s_cfg.n_panels == 0) return false;
+    if (s_cfg.active_layout[0] == '\0') return true;
+
+    char path[96];
+    layout_path(s_cfg.active_layout, path, sizeof(path));
+    FILE *in = fopen(path, "rb");
+    if (in == NULL) return true;
+    fseek(in, 0, SEEK_END);
+    long sz = ftell(in);
+    fseek(in, 0, SEEK_SET);
+
+    bool differs = true;
+    char *live = NULL, *stored = NULL;
+    size_t live_n = 0;
+    FILE *mem = open_memstream(&live, &live_n);
+    if (mem != NULL) {
+        fputs("{\n", mem);
+        write_presentation(mem, &s_cfg);
+        fputs("}\n", mem);
+        fclose(mem);
+        if (sz > 0 && (size_t)sz == live_n && (stored = cfg_alloc(live_n)) != NULL) {
+            differs = fread(stored, 1, live_n, in) != live_n ||
+                      memcmp(stored, live, live_n) != 0;
+        }
+    }
+    fclose(in);
+    free(live);
+    free(stored);
+    return differs;
+}
+
 esp_err_t config_layout_save(const char *name)
 {
     if (!layout_name_ok(name)) return ESP_ERR_INVALID_ARG;
@@ -1190,23 +1488,32 @@ esp_err_t config_layout_save(const char *name)
 
     char path[96], tmp[96];
     layout_path(name, path, sizeof(path));
-    snprintf(tmp, sizeof(tmp), LAYOUT_DIR "/.tmp.json");
+    /* Staged beside its target under a name the listing skips and that two
+     * saves of different layouts do not share. */
+    snprintf(tmp, sizeof(tmp), LAYOUT_DIR "/%s.new", name);
 
+    config_t *snap = snapshot_cfg(NULL);
+    if (snap == NULL) return ESP_ERR_NO_MEM;
     FILE *f = fopen(tmp, "wb");
-    if (f == NULL) return ESP_FAIL;
+    if (f == NULL) { free(snap); return ESP_FAIL; }
     fputs("{\n", f);
-    write_presentation(f);
+    write_presentation(f, snap);
     fputs("}\n", f);
-    if (fflush(f) != 0) { fclose(f); remove(tmp); return ESP_FAIL; }
+    free(snap);
+    bool bad = fflush(f) != 0 || ferror(f) != 0;
     fsync(fileno(f));
-    fclose(f);
+    if (fclose(f) != 0) bad = true;
+    if (bad) { remove(tmp); return ESP_FAIL; }
 
     /* Same atomic-rename discipline as the main config: a power cut leaves
      * either the old layout or the new one. */
     if (rename(tmp, path) != 0) { remove(tmp); return ESP_FAIL; }
 
+    config_lock();
     strncpy(s_cfg.active_layout, name, sizeof(s_cfg.active_layout) - 1);
+    s_cfg.active_layout[sizeof(s_cfg.active_layout) - 1] = '\0';
     config_touch();
+    config_unlock();
     ESP_LOGI(TAG, "saved layout '%s'", name);
     return ESP_OK;
 }
@@ -1217,12 +1524,14 @@ esp_err_t config_layout_delete(const char *name)
     char path[96];
     layout_path(name, path, sizeof(path));
     if (remove(path) != 0) return ESP_ERR_NOT_FOUND;
+    config_lock();
     if (strcmp(s_cfg.active_layout, name) == 0) {
         /* The screens stay on display; only the association is gone, so the
          * user is not left staring at a blank panel because of a delete. */
         s_cfg.active_layout[0] = '\0';
         config_touch();
     }
+    config_unlock();
     return ESP_OK;
 }
 
@@ -1240,7 +1549,7 @@ esp_err_t config_layout_load(const char *name)
     fseek(f, 0, SEEK_SET);
     if (sz <= 0 || sz > 128 * 1024) { fclose(f); return ESP_ERR_INVALID_SIZE; }
 
-    char *buf = malloc((size_t)sz + 1);
+    char *buf = cfg_alloc((size_t)sz + 1);
     if (buf == NULL) { fclose(f); return ESP_ERR_NO_MEM; }
     size_t rd = fread(buf, 1, (size_t)sz, f);
     fclose(f);
@@ -1254,8 +1563,11 @@ esp_err_t config_layout_load(const char *name)
         return rc;
     }
 
+    config_lock();
     strncpy(s_cfg.active_layout, name, sizeof(s_cfg.active_layout) - 1);
+    s_cfg.active_layout[sizeof(s_cfg.active_layout) - 1] = '\0';
     config_touch();
+    config_unlock();
     ESP_LOGI(TAG, "activated layout '%s' (%u panels)", name,
              (unsigned)s_cfg.n_panels);
     return ESP_OK;
@@ -1266,7 +1578,7 @@ esp_err_t config_layout_apply_json(const char *json, size_t len,
 {
     if (err && cap) err[0] = '\0';
 
-    config_t *tmp = malloc(sizeof(config_t));
+    config_t *tmp = cfg_alloc(sizeof(config_t));
     if (tmp == NULL) { snprintf(err, cap, "out of memory"); return ESP_ERR_NO_MEM; }
 
     /*
@@ -1274,11 +1586,13 @@ esp_err_t config_layout_apply_json(const char *json, size_t len,
      * copy of the live config: whatever it omits keeps its current value, and
      * switching layouts cannot silently drop the endpoint you are polling.
      */
+    config_lock();
     *tmp = s_cfg;
+    config_unlock();
     tmp->n_screens = 0;
     tmp->n_panels  = 0;
 
-    parse_err_t pe = { err, cap, false };
+    parse_err_t pe = { err, cap, false, false };
     if (!parse_into_partial(tmp, json, len, &pe)) {
         if (!pe.bad) snprintf(err, cap, "could not parse the layout");
         free(tmp);
@@ -1291,9 +1605,20 @@ esp_err_t config_layout_apply_json(const char *json, size_t len,
     }
     if (!validate(tmp, err, cap)) { free(tmp); return ESP_ERR_INVALID_ARG; }
 
-    s_cfg = *tmp;
-    free(tmp);
+    /*
+     * Only the presentation half is taken from tmp. The rest of it is a copy
+     * of the live config from before the parse, and writing that back would
+     * undo any device or endpoint change made in between.
+     */
+    config_lock();
+    memcpy(s_cfg.screens, tmp->screens, sizeof(s_cfg.screens));
+    memcpy(s_cfg.panels,  tmp->panels,  sizeof(s_cfg.panels));
+    s_cfg.n_screens = tmp->n_screens;
+    s_cfg.n_panels  = tmp->n_panels;
+    if (tmp->next_id > s_cfg.next_id) s_cfg.next_id = tmp->next_id;
     config_touch();
+    config_unlock();
+    free(tmp);
     return ESP_OK;
 }
 
@@ -1314,9 +1639,11 @@ cfg_term_t *config_term0(cfg_panel_t *p)
 cfg_panel_t *config_panel_add(void)
 {
     if (s_cfg.n_panels >= CFG_MAX_PANELS) return NULL;
-    cfg_panel_t *p = &s_cfg.panels[s_cfg.n_panels++];
+    /* Filled in before it is counted, so nothing that walks the array can
+     * meet a slot that is still whatever was there before. */
+    cfg_panel_t *p = &s_cfg.panels[s_cfg.n_panels];
     memset(p, 0, sizeof(*p));
-    p->id   = s_cfg.next_id++;
+    p->id   = take_id(&s_cfg);
     p->kind = TILE_STAT;
     p->fmt  = FMT_AUTO;
     /* Zero is a legal pin -- it means "no prefix" -- so auto has to be set
@@ -1324,6 +1651,7 @@ cfg_panel_t *config_panel_add(void)
     p->scale = FMT_PIN_AUTO;
     p->vmin = p->vmax = p->warn = p->crit = NAN;
     p->w = p->h = 1;
+    s_cfg.n_panels++;
     return p;
 }
 
@@ -1545,13 +1873,14 @@ cfg_endpoint_t *config_endpoint_by_id(uint16_t id)
 cfg_endpoint_t *config_endpoint_add(void)
 {
     if (s_cfg.n_endpoints >= CFG_MAX_ENDPOINTS) return NULL;
-    cfg_endpoint_t *e = &s_cfg.endpoints[s_cfg.n_endpoints++];
+    cfg_endpoint_t *e = &s_cfg.endpoints[s_cfg.n_endpoints];
     memset(e, 0, sizeof(*e));
-    e->id         = s_cfg.next_id++;
+    e->id         = take_id(&s_cfg);
     e->kind       = EP_TEXT;
     e->poll_s     = 0;
     e->timeout_ms = 8000;
     e->enabled    = true;
+    s_cfg.n_endpoints++;
     return e;
 }
 
