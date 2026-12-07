@@ -187,7 +187,13 @@ static void handle_sample(prom_text_parser_t *p, char *s, size_t len)
         size_t t0 = i;
         while (i < len && !is_ws(s[i])) i++;
         prom_value_t ts = prom_parse_value(s + t0, i - t0);
-        if (prom_is_num(ts)) { smp.has_ts = true; smp.ts_ms = (int64_t)ts.num; }
+        /* Range-checked: a double outside int64 is undefined to convert, and
+         * 9.2e18 is the largest magnitude that is exactly representable and
+         * still inside it. */
+        if (prom_is_num(ts) && ts.num >= -9.2e18 && ts.num <= 9.2e18) {
+            smp.has_ts = true;
+            smp.ts_ms  = (int64_t)ts.num;
+        }
     }
     /*
      * Anything from here is an OpenMetrics exemplar (trace ids), which a panel
@@ -310,6 +316,11 @@ bool prom_text_feed(prom_text_parser_t *p, const char *data, size_t len)
 
     const char *cur = data, *end = data + len;
     p->st.bytes += len;
+
+    /* "# EOF" ends the exposition for good, not for the rest of one chunk.
+     * Checked on entry so that what follows it is dropped wherever the
+     * chunk boundaries happen to fall. */
+    if (p->saw_eof) return true;
 
     while (cur < end) {
         const char *nl = memchr(cur, '\n', (size_t)(end - cur));

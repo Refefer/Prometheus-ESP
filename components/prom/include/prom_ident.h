@@ -67,7 +67,8 @@ prom_series_id_t prom_series_id(const char *name, size_t name_len,
  * Values are re-escaped. This is what goes in config.json as "sel", and it is
  * the identity of record -- the hash is only an index into it, so a future
  * change to the hash function costs nothing.
- * Returns bytes written excluding the NUL, or 0 on overflow.
+ * Returns bytes written excluding the NUL, or 0 on overflow. An empty name is
+ * not a series and also returns 0.
  */
 size_t prom_render(char *dst, size_t cap, const char *name, size_t name_len,
                    const prom_label_t *labels, size_t n);
@@ -75,6 +76,15 @@ size_t prom_render(char *dst, size_t cap, const char *name, size_t name_len,
 /*
  * Inverse of prom_render. Copies `sel` into `scratch` and parses in place, so
  * the returned pointers alias scratch and are valid as long as it is.
+ *
+ * Fails on a selector with more than `max` labels, or with a label too long
+ * to hold: matching on the ones that fit would match more than was asked for.
+ *
+ * `le` and `quantile` are not part of a selector. They are accepted and
+ * dropped here, exactly as the exposition parser lifts them out of a sample's
+ * label set -- a selector names the family, and the bucket bound or quantile
+ * is data within it. So every bucket of a histogram renders to one selector,
+ * by design.
  */
 bool prom_parse_selector(const char *sel, char *scratch, size_t scratch_cap,
                          const char **name_out, uint16_t *name_len_out,
