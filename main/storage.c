@@ -14,26 +14,48 @@ static bool s_data_ok;
 
 /* One-shot "we have already formatted this" marker, so a factory-fresh
  * partition gets formatted but a previously-working one never does. */
-#define NVS_NS       "prompanel"
+/*
+ * Its own namespace: the marker used to share the secrets' one, so a secrets
+ * factory reset erased it and the next failed mount reformatted a partition
+ * that had been formatted long ago. The old place is still read, so a device
+ * marked before this change stays marked.
+ */
+#define NVS_NS       "promstore"
+#define NVS_NS_OLD   "prompanel"
 #define KEY_DATA_FMT "data_fmt"
 
-static bool data_formatted_before(void)
+static bool marker_in(const char *ns)
 {
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    if (nvs_open(ns, NVS_READONLY, &h) != ESP_OK) return false;
     uint8_t v = 0;
     esp_err_t err = nvs_get_u8(h, KEY_DATA_FMT, &v);
     nvs_close(h);
     return err == ESP_OK && v != 0;
 }
 
-static void mark_data_formatted(void)
+static bool data_formatted_before(void)
+{
+    return marker_in(NVS_NS) || marker_in(NVS_NS_OLD);
+}
+
+/* False when the marker could not be recorded. The caller must not format on
+ * the strength of a marker it failed to write: "once" would then be every
+ * boot. */
+static bool mark_data_formatted(void)
 {
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_u8(h, KEY_DATA_FMT, 1);
-    nvs_commit(h);
-    nvs_close(h);
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, KEY_DATA_FMT, 1);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "cannot record that the data partition was formatted: %s",
+                 esp_err_to_name(err));
+    }
+    return err == ESP_OK;
 }
 
 static bool mount_littlefs(const char *label, const char *base, bool format_on_fail)
@@ -64,10 +86,17 @@ esp_err_t storage_init(void)
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_LOGW(TAG, "NVS needs erasing (%s)", esp_err_to_name(err));
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
+        err = nvs_flash_erase();
+        if (err == ESP_OK) err = nvs_flash_init();
     }
-    ESP_ERROR_CHECK(err);
+    /* Not fatal: the whole point of this module is a panel that comes up
+     * degraded and says so rather than one that reboots on a wall for ever.
+     * Without NVS there are no stored credentials, so it lands in setup. */
+    bool nvs_ok = (err == ESP_OK);
+    if (!nvs_ok) {
+        ESP_LOGE(TAG, "NVS unavailable (%s): Wi-Fi credentials and the push "
+                      "token will not persist", esp_err_to_name(err));
+    }
 
     /* config: formatting on failure is correct -- an unreadable config
      * partition means starting over, and the alternative is a device that
@@ -86,10 +115,14 @@ esp_err_t storage_init(void)
      */
     s_data_ok = mount_littlefs("data", STORAGE_DATA_PATH, false);
     if (!s_data_ok) {
-        if (!data_formatted_before()) {
-            ESP_LOGI(TAG, "data partition is unformatted; formatting once");
-            mark_data_formatted();
-            s_data_ok = mount_littlefs("data", STORAGE_DATA_PATH, true);
+        if (!nvs_ok) {
+            ESP_LOGW(TAG, "%s failed to mount and NVS cannot say whether it "
+                          "was ever formatted; NOT formatting.", STORAGE_DATA_PATH);
+        } else if (!data_formatted_before()) {
+            if (mark_data_formatted()) {
+                ESP_LOGI(TAG, "data partition is unformatted; formatting once");
+                s_data_ok = mount_littlefs("data", STORAGE_DATA_PATH, true);
+            }
         } else {
             ESP_LOGW(TAG, "%s failed to mount and has been formatted before; "
                           "NOT reformatting. Continuing without cached history.",
@@ -97,7 +130,7 @@ esp_err_t storage_init(void)
         }
     }
 
-    return s_cfg_ok ? ESP_OK : ESP_FAIL;
+    return (s_cfg_ok && nvs_ok) ? ESP_OK : ESP_FAIL;
 }
 
 bool storage_cfg_ready(void)  { return s_cfg_ok; }

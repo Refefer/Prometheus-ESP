@@ -26,12 +26,16 @@
 #define CFG_MAX_ENDPOINTS    8
 /* A screen holds twelve 1x1 cells, so it cannot show more than twelve panels.
  * Keeping the cap at the real limit matters: poller_snap_t carries every slot
- * and three static copies of it live in internal SRAM. */
+ * and three static copies of it live in internal SRAM (GET /status borrows a
+ * fourth from PSRAM for the length of the request). */
 #define CFG_MAX_PANELS      12
 #define CFG_MAX_SCREENS      6
 #define CFG_URL_MAX        192
 #define CFG_NAME_MAX        24
-#define CFG_SEL_MAX        160
+/* A selector is the series' rendered identity, labels and all. 160 left a
+ * five-label container series twelve bytes of headroom, and one that did not
+ * fit vanished from the browser without a word. */
+#define CFG_SEL_MAX        256
 #define CFG_TITLE_MAX       32
 
 typedef enum { EP_TEXT = 0, EP_PROMAPI } ep_kind_t;
@@ -220,6 +224,15 @@ esp_err_t config_load(void);
 
 config_t *config_get(void);
 
+/*
+ * The lock the live config is read and changed under. It is the LVGL lock:
+ * UI code holds it already, so only the tasks that are not the UI -- the
+ * poller rebuilding its watch list, an HTTP handler -- need to take it, and
+ * they must around any read that spans more than one field. Recursive.
+ */
+void config_lock(void);
+void config_unlock(void);
+
 /* Mark dirty; the flush happens a couple of seconds after the last change so
  * ticking forty checkboxes writes once, not forty times. */
 void config_touch(void);
@@ -246,8 +259,8 @@ esp_err_t config_flush_sync(void);
  * new one, which is worse than rejecting it. On failure nothing changes and
  * `err` explains why in terms of the document, not of C.
  *
- * Safe to call from the HTTP task: it takes no LVGL lock and does not touch
- * the poller's state directly -- both notice via config_generation().
+ * Safe to call from the HTTP task: the swap is made under config_lock(), and
+ * the poller and the dashboard pick the change up via config_generation().
  */
 esp_err_t config_apply_json(const char *json, size_t len,
                             char *err, size_t err_cap);
@@ -363,6 +376,9 @@ bool config_move_panel(cfg_panel_t *p, int col, int row);
  */
 int  config_layout_list(char names[][CFG_LAYOUT_NAME_MAX], int max);
 esp_err_t config_layout_save(const char *name);
+/* True when what is on screen is not what the active layout holds, so that
+ * loading another would discard it. LVGL task only. */
+bool config_layout_unsaved(void);
 esp_err_t config_layout_load(const char *name);
 esp_err_t config_layout_delete(const char *name);
 /* Tiles in a stored layout, or -1 if it cannot be read. */

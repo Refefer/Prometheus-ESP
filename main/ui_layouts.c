@@ -78,7 +78,13 @@ static void activate(const char *name)
     const char *active = config_active_layout();
     bool same = (strcmp(active, name) == 0);
 
-    if (!same && active[0] == '\0' && config_get()->n_panels > 0) {
+    /*
+     * Whatever is on screen and not stored goes to the autosave first. This
+     * used to happen only when no layout was active -- once per boot -- so
+     * every later switch dropped the tiles moved since the last save. Not
+     * when the autosave is the one being loaded: saving would overwrite it.
+     */
+    if (!same && strcmp(name, AUTOSAVE_NAME) != 0 && config_layout_unsaved()) {
         if (config_layout_save(AUTOSAVE_NAME) == ESP_OK) {
             ui_toast("Saved what was on screen as '" AUTOSAVE_NAME "'",
                      SEV_OK, 2600);

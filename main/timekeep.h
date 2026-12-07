@@ -29,6 +29,15 @@ const timekeep_zone_t *timekeep_zones(int *count);
 /* Index into timekeep_zones() of this TZ string, or -1 if it is not listed. */
 int timekeep_zone_index(const char *tz);
 
+/*
+ * Whether a string is plausibly a POSIX TZ value: non-empty and made only of
+ * the characters one is written with. It is not a parse -- newlib does that,
+ * and falls back to UTC on what it cannot read -- but it keeps quotes,
+ * control characters and the like out of a value that is handed to setenv
+ * and printed back into JSON.
+ */
+bool timekeep_tz_ok(const char *tz);
+
 /* False until the clock has actually been set, so the UI can show nothing
  * rather than 1970. */
 bool timekeep_valid(void);

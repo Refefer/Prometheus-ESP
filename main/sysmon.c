@@ -19,7 +19,9 @@ static const char *TAG = "sysmon";
  */
 static uint32_t s_prev_idle[portNUM_PROCESSORS];
 static uint32_t s_prev_wall;
-static volatile int s_busy[portNUM_PROCESSORS] = { -1, -1 };
+/* -1 until the first sample; filled in sysmon_start rather than by an
+ * initialiser, which would have to know how many cores there are. */
+static volatile int s_busy[portNUM_PROCESSORS];
 
 static void sample(void *arg)
 {
@@ -38,7 +40,7 @@ static void sample(void *arg)
     }
 
     ESP_LOGI(TAG, "cpu0 %d%%  cpu1 %d%%  SRAM %uK (min %uK)  PSRAM %uK",
-             s_busy[0], s_busy[1],
+             sysmon_cpu_pct(0), sysmon_cpu_pct(1),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
@@ -52,6 +54,7 @@ void sysmon_start(void)
     s_prev_wall = (uint32_t)esp_timer_get_time();
     for (int c = 0; c < portNUM_PROCESSORS; c++) {
         s_prev_idle[c] = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(c);
+        s_busy[c] = -1;
     }
 
     const esp_timer_create_args_t args = {
