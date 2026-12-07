@@ -84,7 +84,9 @@ typedef struct {
     uint8_t n_matched;               /* total matches, may exceed n_children */
     char    child_label[POLLER_MAX_CHILDREN][POLLER_CHILD_LABEL];
     float   child_value[POLLER_MAX_CHILDREN];
-    char    child_num[POLLER_MAX_CHILDREN][16];
+    /* As wide as num[]: the same style formats both, so a narrower row would
+     * truncate a value the headline shows whole. */
+    char    child_num[POLLER_MAX_CHILDREN][POLLER_TEXT_MAX];
     uint8_t child_order[POLLER_MAX_CHILDREN];
     bool   restarted;                /* counter reset seen on this scrape */
 } poller_metric_t;
@@ -124,9 +126,14 @@ const poller_ep_status_t *poller_ep_status(const poller_snap_t *snap,
                                            uint16_t ep_id);
 
 /* Copies the current snapshot. Safe from the LVGL task; holds the mutex for
- * microseconds. Safe to call before poller_start(), which yields a zeroed
- * snapshot rather than crashing -- the UI is built before the poller runs. */
-void poller_snapshot(poller_snap_t *out);
+ * microseconds. Safe to call before poller_start() -- the UI is built before
+ * the poller runs.
+ *
+ * Returns false when nothing was copied. Before the poller starts, *out is
+ * zeroed, which lays out as "no data". If the poller held the lock too long,
+ * *out is NOT TOUCHED: a caller that passes its previous copy keeps it, and a
+ * caller that passes fresh memory must have zeroed it first. */
+bool poller_snapshot(poller_snap_t *out);
 
 /* Ask for the watch list to be rebuilt from the stored panels. Safe from any
  * task: it raises a flag and wakes the scrape loop, which does the work, so

@@ -91,7 +91,7 @@ typedef struct {
     uint8_t        n_matched;     /* may exceed n_children; the tile says "+N" */
     const char   (*child_label)[20];
     const float   *child_value;
-    const char   (*child_num)[16];
+    const char   (*child_num)[24];   /* POLLER_TEXT_MAX */
     const uint8_t *child_order;
 } tile_data_t;
 
