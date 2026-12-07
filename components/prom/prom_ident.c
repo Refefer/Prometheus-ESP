@@ -87,6 +87,10 @@ prom_lbl_res_t prom_scan_labels(char *s, size_t len, size_t *pos,
         size_t v0 = i;
         bool closed = false;
         while (i < len) {
+            /* A NUL cannot survive the trip through a selector string, which
+             * is how a series is named in config.json, and it is the
+             * canonical form's own separator. Not a label value. */
+            if (s[i] == '\0') return PROM_LBL_MALFORMED;
             if (s[i] == '\\' && i + 1 < len) { i += 2; continue; }
             if (s[i] == '"') { closed = true; break; }
             i++;
@@ -96,7 +100,14 @@ prom_lbl_res_t prom_scan_labels(char *s, size_t len, size_t *pos,
         i++;                                   /* past the closing quote */
 
         uint16_t v_len = prom_unescape_inplace(s + v0, v_raw);
-        if (k_len > PROM_LABEL_KEY_MAX || v_len > PROM_LABEL_VAL_MAX) continue;
+        /* A label that cannot be held is a label that cannot be dropped
+         * either: without it, two series that differ only there share one
+         * identity. Reported the same way as one label too many, so the
+         * caller skips the sample and counts it. */
+        if (k_len > PROM_LABEL_KEY_MAX || v_len > PROM_LABEL_VAL_MAX) {
+            too_many = true;
+            continue;
+        }
 
         if (k_len == 2 && memcmp(s + k0, "le", 2) == 0) {
             if (le_out) *le_out = prom_parse_value(s + v0, v_len);
@@ -105,6 +116,14 @@ prom_lbl_res_t prom_scan_labels(char *s, size_t len, size_t *pos,
         if (k_len == 8 && memcmp(s + k0, "quantile", 8) == 0) {
             if (quantile_out) *quantile_out = prom_parse_value(s + v0, v_len);
             continue;
+        }
+
+        /* The same key twice names no series: which value is it? */
+        for (uint8_t d = 0; d < *n_out; d++) {
+            if (out[d].key_len == k_len &&
+                memcmp(out[d].key, s + k0, k_len) == 0) {
+                return PROM_LBL_MALFORMED;
+            }
         }
 
         if (*n_out >= max) { too_many = true; continue; }
@@ -228,8 +247,11 @@ bool prom_parse_selector(const char *sel, char *scratch, size_t scratch_cap,
     while (i < len && is_ws(scratch[i])) i++;
     if (i < len && scratch[i] == '{') {
         prom_value_t le = prom_absent(), q = prom_absent();
+        /* Anything but a clean scan is a refusal. Too many labels used to
+         * pass with the surplus dropped, and a selector missing some of its
+         * filters matches more series than the one that was written. */
         if (prom_scan_labels(scratch, len, &i, labels, max, n_out, &le, &q)
-            == PROM_LBL_MALFORMED) {
+            != PROM_LBL_OK) {
             return false;
         }
     }

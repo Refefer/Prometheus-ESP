@@ -7,7 +7,8 @@
 #   make        build and run
 #   make asan   the same under AddressSanitizer + UBSan  <-- use this one
 CC      ?= cc
-CFLAGS  ?= -std=c11 -Wall -Wextra -Wshadow -Wconversion -O1 -g -I../include
+CFLAGS  ?= -std=c11 -Wall -Wextra -Wshadow -Wconversion -O1 -g
+override CFLAGS += -I../include
 SRCS     = main.c ../prom_value.c ../prom_text.c ../prom_ident.c ../prom_math.c
 
 .PHONY: test asan clean

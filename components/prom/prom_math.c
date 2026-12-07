@@ -13,6 +13,10 @@ rate_status_t prom_rate_step(rate_state_t *st, prom_value_t v, int64_t t_ms,
         return RATE_NOT_FINITE;
     }
 
+    /* Every path writes the output. A caller that reads it without checking
+     * the status gets "no rate", not the previous call's number. */
+    if (out_per_sec) *out_per_sec = NAN;
+
     if (!st->armed) {
         st->prev      = v.num;
         st->prev_t_ms = t_ms;

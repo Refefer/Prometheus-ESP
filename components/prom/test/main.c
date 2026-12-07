@@ -454,6 +454,53 @@ static void test_parser_semantics(void)
     replay(b3, strlen(b3), 0, &d3, &st3);
     CHECK(st3.samples == 2, "trailing line with no newline (got %u)", st3.samples);
     free(d3.buf);
+
+    /* "# EOF" ends the stream wherever the chunk boundaries fall. */
+    printf("EOF is chunk-independent\n");
+    const char *b4 = "foo 1\n# EOF\nbar 2\nbaz 3\n";
+    for (size_t chunk = 0; chunk <= 7; chunk += (chunk == 0 ? 1 : 6)) {
+        digest_t d4 = {0};
+        prom_text_stats_t st4;
+        replay(b4, strlen(b4), chunk, &d4, &st4);
+        CHECK(st4.samples == 1, "nothing after # EOF at chunk %u (got %u)",
+              (unsigned)chunk, st4.samples);
+        CHECK(strstr(d4.buf, "S|foo|") != NULL, "sample before # EOF survives");
+        free(d4.buf);
+    }
+
+    /* Labels that cannot be held cost the sample, never its identity. */
+    printf("unusable labels\n");
+    char longkey[PROM_LABEL_KEY_MAX + 40];
+    memset(longkey, 'k', sizeof(longkey) - 1);
+    longkey[sizeof(longkey) - 1] = '\0';
+    char b5[512];
+    snprintf(b5, sizeof(b5), "ok 1\nm{%s=\"1\"} 1\nm{a=\"1\",a=\"2\"} 2\n"
+                             "t 1 9223372036854775807\nt2 1 1e300\n", longkey);
+    digest_t d5 = {0};
+    prom_text_stats_t st5;
+    replay(b5, strlen(b5), 0, &d5, &st5);
+    CHECK(st5.samples == 3, "over-long and duplicate keys skip the sample (got %u)",
+          st5.samples);
+    CHECK(st5.err_too_many_labels == 1, "over-long key is counted (got %u)",
+          st5.err_too_many_labels);
+    CHECK(st5.err_bad_label == 1, "duplicate key is counted (got %u)",
+          st5.err_bad_label);
+    free(d5.buf);
+
+    /* A selector with more labels than fit is refused, not trimmed. */
+    char scr[512]; const char *nm; uint16_t nl; prom_label_t L[8]; uint8_t n;
+    CHECK(!prom_parse_selector(
+              "m{a=\"1\",b=\"1\",c=\"1\",d=\"1\",e=\"1\",f=\"1\",g=\"1\","
+              "h=\"1\",i=\"1\"}", scr, sizeof(scr), &nm, &nl, L, 8, &n),
+          "nine labels into eight is refused");
+    CHECK(prom_parse_selector("m{a=\"1\",le=\"0.5\"}", scr, sizeof(scr), &nm,
+                              &nl, L, 8, &n) && n == 1,
+          "le is not a selector label");
+
+    rate_state_t rs; memset(&rs, 0, sizeof(rs));
+    float r = 7.0f;
+    prom_rate_step(&rs, prom_num(1), 1000, 45000, &r);
+    CHECK(isnan(r), "warming writes the output");
 }
 
 /* -------------------------------------------------------------------- main */
