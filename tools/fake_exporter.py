@@ -12,9 +12,10 @@ supposed to survive, which is the part a real exporter will not do on demand:
     /metrics?chunked=1  no Content-Length, chunked transfer
     /metrics?html=1     an HTML page (wrong URL -> "no metrics found")
     /metrics?truncate=1 cut the body off mid-line
-    /metrics?huge=1     ~4MB body (streaming parser must not care)
+    /metrics?huge=1     ~470KB body, 261 families (streaming parser must not care)
     /metrics?empty=1    200 with no samples
     /reset              restart every counter (counter-reset detection)
+    /rebase             put the large counter bases back after a /reset
     /down               stop answering until /up  (staleness ladder)
     /up                 start answering again
 
@@ -34,7 +35,10 @@ EPOCH = [START]          # reset moves this forward
 # samples at 1.2e13 is exactly zero), but /reset must drop them too or it
 # simulates a small backward step rather than a restart -- and Prometheus
 # reset semantics (delta = v_now) then legitimately produce an absurd spike.
+# /rebase puts them back, so the float32 case can be tested again without
+# restarting the exporter.
 BASE = [1.0]
+PORT = [9100]
 SERVING = [True]
 MODE = [""]        # sticky shape for /metrics, set via /mode?set=...
 
@@ -93,7 +97,7 @@ http_request_duration_seconds_sum {n * 0.0182:.3f}
 http_request_duration_seconds_count {n:.0f}
 # HELP up 1 if the target is reachable.
 # TYPE up gauge
-up{{instance="fake:9100",job="node"}} 1
+up{{instance="fake:{PORT[0]}",job="node"}} 1
 # HELP node_os_info Label carrier, always 1.
 # TYPE node_os_info gauge
 node_os_info{{name="Fake Linux",version="1.0"}} 1
@@ -115,6 +119,9 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/reset":
             EPOCH[0] = time.time(); BASE[0] = 0.0
             return self._text("counters reset (process-restart semantics)\n")
+        if u.path == "/rebase":
+            BASE[0] = 1.0
+            return self._text("large counter bases restored\n")
         if u.path == "/down":
             SERVING[0] = False;     return self._text("now refusing\n")
         if u.path == "/up":
@@ -134,7 +141,20 @@ class H(BaseHTTPRequestHandler):
             q[MODE[0]] = ["1"]
 
         if "slow" in q:
-            time.sleep(float(q["slow"][0]))
+            # A typo here used to raise and close the socket with no reply at
+            # all, which the panel reports as "connection failed" -- the very
+            # confusion this mode is for telling apart.
+            try:
+                delay = max(0.0, float(q["slow"][0]))
+            except ValueError:
+                msg = b"slow= takes a number of seconds\n"
+                self.send_response(400)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
+            time.sleep(delay)
         if "html" in q:
             return self._send(b"<html><body><h1>It works!</h1></body></html>",
                               "text/html")
@@ -191,5 +211,6 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=9100)
     ap.add_argument("--host", default="0.0.0.0")
     a = ap.parse_args()
+    PORT[0] = a.port
     print(f"fake exporter on http://{a.host}:{a.port}/metrics", flush=True)
     ThreadingHTTPServer((a.host, a.port), H).serve_forever()

@@ -80,3 +80,9 @@ CONFIG_LV_FONT_MONTSERRAT_28=y
 # than no clock, so it checks every five minutes. One NTP exchange is under
 # 100 bytes.
 CONFIG_LWIP_SNTP_UPDATE_DELAY=300000
+
+# Sockets. The default of 10 is under what the design can hold open at once:
+# one keep-alive connection per endpoint (8), the HTTP listener and each
+# client on it, SNTP, and a one-shot probe from the browser or the Test
+# button. Past the ceiling an exporter that is up reads "connection failed".
+CONFIG_LWIP_MAX_SOCKETS=24

@@ -30,7 +30,7 @@ idf_component_register(
     REQUIRES
         driver esp_lcd esp_timer
         esp_wifi esp_http_client esp-tls esp_netif esp_event
-        nvs_flash json app_update esp_http_server
+        nvs_flash json esp_http_server
         lwip
         prom
 )
