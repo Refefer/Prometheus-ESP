@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* prom_type_t values, mirrored so this file stays free of every other header
@@ -154,21 +155,29 @@ void ui_fmt_duration(double seconds, char *out, size_t cap)
      * Always exactly two units, never three. "3d 4h 12m" is harder to read at
      * a glance than "3d 4h" and is never more actionable on a wall panel.
      */
-    if (a < 1e-6)      snprintf(out, cap, "%s%.0f ns", sign, a * 1e9);
-    else if (a < 1e-3) snprintf(out, cap, "%s%.0f us", sign, a * 1e6);
-    else if (a < 1.0)  snprintf(out, cap, "%s%.0f ms", sign, a * 1e3);
-    else if (a < 60.0) snprintf(out, cap, "%s%.*f s", sign, a < 10 ? 1 : 0, a);
-    else if (a < 3600.0) {
-        int m = (int)(a / 60), s = (int)a % 60;
-        snprintf(out, cap, "%s%dm %02ds", sign, m, s);
-    } else if (a < 86400.0) {
-        int h = (int)(a / 3600), m = ((int)a % 3600) / 60;
-        snprintf(out, cap, "%s%dh %02dm", sign, h, m);
-    } else if (a < 7.0 * 86400.0) {
-        int d = (int)(a / 86400), h = ((int)a % 86400) / 3600;
-        snprintf(out, cap, "%s%dd %dh", sign, d, h);
-    } else {
-        snprintf(out, cap, "%s%dd", sign, (int)(a / 86400));
+    /*
+     * Each branch is chosen from the number it is about to print, not from
+     * the raw value: 0.9996 ms printed with %.0f is "1000 us", and 59.6 s is
+     * "60 s". Whole seconds are settled once, as an integer, and bounded
+     * before any cast -- a sentinel like DBL_MAX used to print INT_MIN days.
+     */
+    if (round(a * 1e9) < 1000.0)      snprintf(out, cap, "%s%.0f ns", sign, a * 1e9);
+    else if (round(a * 1e6) < 1000.0) snprintf(out, cap, "%s%.0f us", sign, a * 1e6);
+    else if (round(a * 1e3) < 1000.0) snprintf(out, cap, "%s%.0f ms", sign, a * 1e3);
+    else if (a < 9.95)                snprintf(out, cap, "%s%.1f s", sign, a);
+    else if (round(a) < 60.0)         snprintf(out, cap, "%s%.0f s", sign, a);
+    else if (a >= 999999.0 * 86400.0) snprintf(out, cap, "%s>999999d", sign);
+    else {
+        long long t = (long long)round(a);
+        if (t < 3600) {
+            snprintf(out, cap, "%s%lldm %02llds", sign, t / 60, t % 60);
+        } else if (t < 86400) {
+            snprintf(out, cap, "%s%lldh %02lldm", sign, t / 3600, (t % 3600) / 60);
+        } else if (t < 7 * 86400) {
+            snprintf(out, cap, "%s%lldd %lldh", sign, t / 86400, (t % 86400) / 3600);
+        } else {
+            snprintf(out, cap, "%s%lldd", sign, t / 86400);
+        }
     }
 }
 
@@ -336,7 +345,9 @@ void ui_fmt_value(double v, const fmt_style_t *sy, fmt_state_t *st,
                   char *suffix, size_t suffix_cap,
                   bool *numeric_only)
 {
-    static const fmt_style_t k_plain = { FMT_RAW, "", FMT_PIN_AUTO, false };
+    static const fmt_style_t k_plain = { .mode = FMT_RAW, .unit = "",
+                                         .pin = FMT_PIN_AUTO, .group = false,
+                                         .prefix = NULL, .suffix = NULL };
     if (sy == NULL) sy = &k_plain;
 
     bool numeric = false;
@@ -379,7 +390,9 @@ void ui_fmt_join(double v, const fmt_style_t *sy, char *out, size_t cap)
 void ui_fmt_axis(double v, const fmt_style_t *sy, char *out, size_t cap)
 {
     if (out == NULL || cap == 0) return;
-    static const fmt_style_t k_plain = { FMT_RAW, "", FMT_PIN_AUTO, false };
+    static const fmt_style_t k_plain = { .mode = FMT_RAW, .unit = "",
+                                         .pin = FMT_PIN_AUTO, .group = false,
+                                         .prefix = NULL, .suffix = NULL };
     if (sy == NULL) sy = &k_plain;
     const fmt_mode_t mode = sy->mode;
     out[0] = '\0';
@@ -411,6 +424,22 @@ void ui_fmt_axis(double v, const fmt_style_t *sy, char *out, size_t cap)
             char *end = num + strlen(num) - 1;
             while (end > dot && *end == '0') *end-- = '\0';
             if (end == dot) *end = '\0';
+        }
+        /*
+         * Two readings that are not ticks. A value under the bottom of the
+         * prefix ladder comes back as all zeros, and with them stripped the
+         * tick read "0" -- or "0M" under a pinned prefix -- for a value that
+         * is not zero. And a raw value with no prefix can run to dozens of
+         * digits. Both are written as a one-digit mantissa and an exponent,
+         * in the base unit, which is true at any scale and five characters.
+         */
+        bool zeroed = strtod(num, NULL) == 0.0;
+        if (zeroed || strlen(num) > 9) {
+            int    ex = (int)floor(log10(fabs(v)));
+            double m  = round(v / pow(10.0, ex));
+            if (fabs(m) >= 10.0) { m /= 10.0; ex++; }
+            snprintf(out, cap, "%.0fe%d%s", m, ex, sy->unit ? sy->unit : "");
+            return;
         }
         if (suf[0]) snprintf(out, cap, "%s%s", num, suf);
         else        safe_copy(out, cap, num);
