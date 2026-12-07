@@ -116,7 +116,7 @@ theme_id_t app_theme_id(void) { return s_id; }
 
 void app_theme_set(theme_id_t id)
 {
-    if (id >= THEME_COUNT) return;
+    if ((unsigned)id >= THEME_COUNT) return;
     if (id == s_id && s_valid) return;
     s_id = id;
     rebuild();
@@ -127,7 +127,7 @@ void app_theme_set(theme_id_t id)
 
 const char *app_theme_name(theme_id_t id)
 {
-    return (id < THEME_COUNT) ? k_themes[id].name : "";
+    return ((unsigned)id < THEME_COUNT) ? k_themes[id].name : "";
 }
 
 static char norm(char c)
@@ -139,7 +139,7 @@ static char norm(char c)
 const char *app_theme_slug(theme_id_t id)
 {
     static char buf[THEME_COUNT][20];
-    if (id >= THEME_COUNT) return "";
+    if ((unsigned)id >= THEME_COUNT) return "";
     if (buf[id][0] == '\0') {
         const char *n = k_themes[id].name;
         size_t w = 0;

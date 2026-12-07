@@ -259,6 +259,7 @@ typedef struct { lv_obj_t *val, *suf; } stat_priv_t;
 static void stat_build(tile_inst_t *t, lv_obj_t *body)
 {
     stat_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -297,6 +298,7 @@ static const char *suf_text(const tile_data_t *d)
 static void stat_update(tile_inst_t *t, const tile_data_t *d)
 {
     stat_priv_t *p = t->priv;
+    if (p == NULL) return;
     const char *txt = d->state == MS_OK ? d->num : "--";
     const lv_font_t *f = fit_font(num_font(t, d->numeric_only), txt,
                                   d->numeric_only,
@@ -322,6 +324,7 @@ const tile_vt_t tile_stat_vt = {
 static void spark_build(tile_inst_t *t, lv_obj_t *body)
 {
     chart_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -362,6 +365,7 @@ static void spark_build(tile_inst_t *t, lv_obj_t *body)
 static void spark_update(tile_inst_t *t, const tile_data_t *d)
 {
     chart_priv_t *p = t->priv;
+    if (p == NULL) return;
     const char *txt = d->state == MS_OK ? d->num : "--";
     /* At 2x1 and wider the sparkline takes half the body, so the value only
      * gets the other half. */
@@ -405,6 +409,7 @@ static void chart_tick_cb(lv_event_t *e)
 
     tile_inst_t *t = lv_event_get_user_data(e);
     chart_priv_t *p = t->priv;
+    if (p == NULL) return;
     if (dsc->text == NULL) return;
 
     if (dsc->id == LV_CHART_AXIS_PRIMARY_Y) {
@@ -421,6 +426,7 @@ static void chart_tick_cb(lv_event_t *e)
 static void chartt_build(tile_inst_t *t, lv_obj_t *body)
 {
     chart_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -466,6 +472,7 @@ static void chartt_build(tile_inst_t *t, lv_obj_t *body)
 static void chartt_update(tile_inst_t *t, const tile_data_t *d)
 {
     chart_priv_t *p = t->priv;
+    if (p == NULL) return;
     p->scale = d->scale;
     p->group = d->group;
     p->fmt   = d->fmt;
@@ -525,11 +532,16 @@ static float ratio_hi(const tile_inst_t *t, const tile_data_t *d)
 
 /* -------------------------------------------------------------- TILE_BAR */
 
-typedef struct { lv_obj_t *bar, *val, *suf, *range; } bar_priv_t;
+typedef struct {
+    lv_obj_t  *bar, *val, *suf, *range;
+    lv_color_t fill;          /* what the indicator was last painted */
+    bool       has_fill;
+} bar_priv_t;
 
 static void bar_build(tile_inst_t *t, lv_obj_t *body)
 {
     bar_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -555,6 +567,7 @@ static void bar_build(tile_inst_t *t, lv_obj_t *body)
 static void bar_update(tile_inst_t *t, const tile_data_t *d)
 {
     bar_priv_t *p = t->priv;
+    if (p == NULL) return;
     const lv_font_t *f = num_font(t, d->numeric_only);
     if (lv_obj_get_style_text_font(p->val, 0) != f) {
         lv_obj_set_style_text_font(p->val, f, 0);
@@ -579,8 +592,13 @@ static void bar_update(tile_inst_t *t, const tile_data_t *d)
         }
         lv_color_t c = app_theme_ramp((ramp_t)t->spec->ramp, frac,
                                       app_theme_sev(t->last_sev));
-        bg_color_if_changed(p->bar, c);
-        lv_obj_set_style_bg_color(p->bar, c, LV_PART_INDICATOR);
+        /* The indicator only. The track keeps the colour it was built with:
+         * painted the same as the fill, every bar read as full. */
+        if (!p->has_fill || p->fill.full != c.full) {
+            lv_obj_set_style_bg_color(p->bar, c, LV_PART_INDICATOR);
+            p->fill     = c;
+            p->has_fill = true;
+        }
     }
 
     char a[24], b[24];
@@ -611,6 +629,7 @@ typedef struct { lv_obj_t *arc, *val, *suf; } gauge_priv_t;
 static void gauge_build(tile_inst_t *t, lv_obj_t *body)
 {
     gauge_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -648,6 +667,7 @@ static void gauge_build(tile_inst_t *t, lv_obj_t *body)
 static void gauge_update(tile_inst_t *t, const tile_data_t *d)
 {
     gauge_priv_t *p = t->priv;
+    if (p == NULL) return;
     label_set_if_changed(p->val, d->state == MS_OK ? d->num : "--");
     text_color_if_changed(p->val, d->state == MS_OK ? app_theme_sev(t->last_sev) : COL_STALE);
 
@@ -715,6 +735,7 @@ typedef struct { lv_obj_t *dot, *word, *sub; } status_priv_t;
 static void status_build(tile_inst_t *t, lv_obj_t *body)
 {
     status_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -734,6 +755,7 @@ static void status_build(tile_inst_t *t, lv_obj_t *body)
 static void status_update(tile_inst_t *t, const tile_data_t *d)
 {
     status_priv_t *p = t->priv;
+    if (p == NULL) return;
     bool up = d->state == MS_OK && d->value != 0.0f;
 
     bg_color_if_changed(p->dot, d->state != MS_OK ? COL_STALE : up ? COL_OK : COL_CRIT);
@@ -772,6 +794,7 @@ typedef struct {
 static void hist_build(tile_inst_t *t, lv_obj_t *body)
 {
     hist_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -820,8 +843,12 @@ static void hist_build(tile_inst_t *t, lv_obj_t *body)
 static void hist_update(tile_inst_t *t, const tile_data_t *d)
 {
     hist_priv_t *p = t->priv;
+    if (p == NULL) return;
 
     if (d->state != MS_OK || !d->has_hist || d->n_buckets == 0) {
+        /* The bars go with the numbers: left up, the tile said "no data"
+         * over the last distribution it had drawn. */
+        lv_obj_add_flag(p->chart, LV_OBJ_FLAG_HIDDEN);
         for (int i = 0; i < 3; i++) label_set_if_changed(p->q_val[i], "--");
         label_set_if_changed(p->lo_lbl, "");
         label_set_if_changed(p->hi_lbl, tile_state_caption(d));
@@ -837,6 +864,7 @@ static void hist_update(tile_inst_t *t, const tile_data_t *d)
     }
     if (peak <= 0) peak = 1.0f;
 
+    lv_obj_clear_flag(p->chart, LV_OBJ_FLAG_HIDDEN);
     lv_chart_set_point_count(p->chart, d->n_buckets);
     for (int i = 0; i < d->n_buckets; i++) {
         lv_coord_t v = (lv_coord_t)((d->bucket_share[i] / peak) * CHART_SPAN);
@@ -907,6 +935,7 @@ typedef struct {
 static void multi_build(tile_inst_t *t, lv_obj_t *body)
 {
     multi_priv_t *p = lv_mem_alloc(sizeof(*p));
+    if (p == NULL) return;          /* out of memory: an empty tile */
     memset(p, 0, sizeof(*p));
     t->priv = p;
 
@@ -953,6 +982,7 @@ static void multi_build(tile_inst_t *t, lv_obj_t *body)
 static void multi_update(tile_inst_t *t, const tile_data_t *d)
 {
     multi_priv_t *p = t->priv;
+    if (p == NULL) return;
 
     if (d->state != MS_OK || d->n_children == 0) {
         for (int r = 0; r < p->rows; r++) {

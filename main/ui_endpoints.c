@@ -59,6 +59,7 @@ static int       s_removed_n;
 static bool      s_dev_tab;
 
 static volatile bool s_testing;
+static char          s_test_auth[SECRETS_AUTH_HEADER_MAX];
 static char          s_test_url[CFG_URL_MAX];
 
 static const int k_dwell_s[] = { 10, 15, 20, 30, 60, 120, 300 };
@@ -71,7 +72,7 @@ static const int k_dwell_s[] = { 10, 15, 20, 30, 60, 120, 300 };
  */
 static const char *const k_url_chips[] = {
     "http://", "192.168.", ".local", ":9090", ":9100", ":12345",
-    "/metrics", "/api/v1/query", NULL
+    "/metrics", NULL
 };
 
 /* ------------------------------------------------------------- testing */
@@ -113,7 +114,8 @@ static void test_task(void *arg)
     if (p != NULL) {
         /* Slot -1: a one-shot connection, so testing never disturbs the
          * cached socket the live poller is using. */
-        http_get_stream(-1, url, NULL, probe_chunk, p, 8000, &res);
+        http_get_stream(-1, url, s_test_auth[0] ? s_test_auth : NULL,
+                        probe_chunk, p, 8000, &res);
         prom_text_finish(p, &st);
         prom_text_free(p);
     }
@@ -146,10 +148,13 @@ static void test_task(void *arg)
             text_color_if_changed(s_result, sev == SEV_OK ? COL_OK
                                                           : app_theme_sev(sev));
         }
+        /* Cleared under the lock the button handler runs under, so the next
+         * test cannot start -- and rewrite the statics this one was handed --
+         * until this one is past them. */
+        s_testing = false;
         lvgl_port_unlock();
     }
-    ESP_LOGI(TAG, "test %s -> %s", url, msg);
-    s_testing = false;
+    ESP_LOGI(TAG, "test -> %s", msg);
     vTaskDelete(NULL);
 }
 
@@ -170,6 +175,14 @@ static void test_cb(lv_event_t *e)
      * probe is in flight. 8KB: TLS handshake plus the streaming parser. */
     strncpy(s_test_url, url, sizeof(s_test_url) - 1);
     s_test_url[sizeof(s_test_url) - 1] = '\0';
+    /* With the credential the poller would send, when this is an endpoint
+     * that already exists and has one. */
+    s_test_auth[0] = '\0';
+    const cfg_endpoint_t *live = config_endpoint_by_id(s_edit[s_sel].id);
+    if (live && live->auth != AUTH_NONE) {
+        secrets_ep_auth_header(live->id, (int)live->auth, s_test_auth,
+                               sizeof(s_test_auth));
+    }
     if (xTaskCreate(test_task, "ep_test", 8192, s_test_url, 4, NULL) != pdPASS) {
         s_testing = false;
         label_set_if_changed(s_result, "out of memory");
@@ -198,7 +211,10 @@ static void token_done(const char *text, void *user)
 {
     (void)user;
     if (text == NULL) return;
-    secrets_set_token(text);
+    if (secrets_set_token(text) != ESP_OK) {
+        /* Refused, not shortened: a token cut to fit is a token nobody has. */
+        ui_toast("That token is too long; the old one is kept", SEV_WARN, 3000);
+    }
     show_push();
 }
 
@@ -409,9 +425,12 @@ static void poll_cb(lv_event_t *e)
      * more work to hit accurately than a button that steps through them. */
     static const int steps[] = { 2, 5, 10, 15, 30, 60 };
     int n = (int)(sizeof(steps) / sizeof(steps[0]));
+    /* The next step above where it is now. An interval that is not one of
+     * these -- pushed over HTTP, or the device default -- moves to its
+     * neighbour, not back to the fastest setting. */
     int i = 0;
-    while (i < n && steps[i] != c->poll_s) i++;
-    c->poll_s = steps[(i + 1) % n];
+    while (i < n && steps[i] <= c->poll_s) i++;
+    c->poll_s = steps[i < n ? i : 0];
     label_set_fmt_if_changed(s_poll_lbl, "every %ds", c->poll_s);
 }
 

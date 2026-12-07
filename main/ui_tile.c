@@ -195,7 +195,12 @@ void tile_update(tile_inst_t *t, const tile_data_t *d)
      * Starting over is the same answer a changed selector gets.
      */
     if (d->interval_s && d->interval_s != t->hist_interval_s) {
-        if (t->hist_interval_s) t->hist_n = 0;
+        if (t->hist_interval_s) {
+            t->hist_n   = 0;
+            /* And forget which reading was last plotted, or the one in hand
+             * is taken for a repeat and the empty chart waits a poll. */
+            t->last_seq = d->seq - 1;
+        }
         t->hist_interval_s = d->interval_s;
     }
 

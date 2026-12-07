@@ -1,6 +1,7 @@
 #include "ui_browser.h"
 
 #include "config.h"
+#include "secrets.h"
 #include "http_util.h"
 #include "lvgl_port.h"
 #include "poller.h"
@@ -64,6 +65,16 @@ static int           s_cat_n;
 static ser_entry_t  *s_ser;
 static int           s_ser_n;
 static volatile bool s_scanning;
+/*
+ * The catalog is written by the scan task for as long as the body streams,
+ * so it is never freed or reset under a scan. Closing the browser, or asking
+ * for another scan, raises s_scan_abort -- the sink returns false and the
+ * transfer stops -- and the task settles the rest under the LVGL lock when it
+ * ends: it frees the catalog if the browser has gone, or starts the scan that
+ * was asked for. s_scanning is only ever cleared under that lock.
+ */
+static volatile bool s_scan_abort;
+static bool          s_rescan_wanted;
 
 /* Level 0 lists names; level 1 lists one name's label sets. */
 static int s_level;
@@ -100,6 +111,9 @@ static uint8_t  s_screen;
 static uint16_t s_ep_id;
 static uint16_t s_pending_ep;
 static char     s_scan_url[CFG_URL_MAX];
+/* The Authorization value for that URL, or empty. Built on the LVGL task with
+ * the URL, for the same reason: the scan task never reads the config. */
+static char     s_scan_auth[SECRETS_AUTH_HEADER_MAX];
 static bool     s_scan_ok;
 static char     s_scan_msg[96];
 static lv_obj_t *s_ep_dd, *s_confirm;
@@ -139,10 +153,13 @@ static cat_entry_t *cat_find_or_add(const char *name, size_t len)
     }
     if (s_cat_n >= CAT_MAX_NAMES) return NULL;
 
-    cat_entry_t *e = &s_cat[s_cat_n++];
+    /* Whole before it is counted: the LVGL task reads this array while the
+     * scan is still filling it. */
+    cat_entry_t *e = &s_cat[s_cat_n];
     memset(e, 0, sizeof(*e));
     memcpy(e->name, name, len);
     e->name[len] = '\0';
+    s_cat_n++;
     return e;
 }
 
@@ -167,6 +184,7 @@ static void render_labels(const prom_sample_t *s, char *out, size_t cap)
 static bool discover_sample(void *ctx, const prom_sample_t *s)
 {
     (void)ctx;
+    if (s_scan_abort) return false;
     /* Group by FAMILY: a histogram's _bucket/_sum/_count are one metric to a
      * person, not three. */
     cat_entry_t *e = cat_find_or_add(s->base_name, s->base_len);
@@ -203,7 +221,9 @@ static bool discover_sample(void *ctx, const prom_sample_t *s)
                 se->value = (float)s->value.num;
                 se->has_value = true;
             }
-            e->ser[e->n_ser++] = (uint16_t)s_ser_n++;
+            e->ser[e->n_ser] = (uint16_t)s_ser_n;
+            s_ser_n++;
+            e->n_ser++;
             if (e->series < 0xFFFF) e->series++;
             found = e->n_ser - 1;
         }
@@ -218,6 +238,16 @@ static bool discover_sample(void *ctx, const prom_sample_t *s)
     }
     return true;
 }
+
+static void catalog_free(void)
+{
+    if (s_cat) { heap_caps_free(s_cat); s_cat = NULL; }
+    if (s_ser) { heap_caps_free(s_ser); s_ser = NULL; }
+    s_cat_n = 0;
+    s_ser_n = 0;
+}
+
+static void rescan_cb(lv_event_t *e);
 
 static bool discover_chunk(void *ctx, const char *d, size_t n)
 {
@@ -242,7 +272,8 @@ static void discover_task(void *arg)
     if (p && url[0]) {
         /* Slot -1: a one-shot connection, so discovery never disturbs the
          * socket the live poller is using. */
-        http_get_stream(-1, url, NULL, discover_chunk, p, 12000, &res);
+        http_get_stream(-1, url, s_scan_auth[0] ? s_scan_auth : NULL,
+                        discover_chunk, p, 12000, &res);
         prom_text_finish(p, &st);
     }
     if (p) prom_text_free(p);
@@ -257,7 +288,11 @@ static void discover_task(void *arg)
                   s_cat_n, (unsigned)st.samples, (unsigned)(res.bytes / 1024));
 
     if (lvgl_port_lock(-1)) {
-        if (s_root != NULL) {          /* the screen can be closed mid-scan */
+        bool again = s_root != NULL && s_rescan_wanted;
+        if (s_root == NULL) {
+            /* Closed mid-scan, and left for this task to free. */
+            catalog_free();
+        } else if (!again) {
             label_set_if_changed(s_status, msg);
             text_color_if_changed(s_status, s_cat_n ? COL_OK : COL_WARN);
             s_scan_ok = url[0] && p && res.klass == HTTP_ERR_NONE && st.samples > 0;
@@ -267,10 +302,13 @@ static void discover_task(void *arg)
             render_rows();
             if (s_pending_ep) confirm_rebind();
         }
+        s_scan_abort    = false;
+        s_rescan_wanted = false;
+        s_scanning      = false;
+        if (again) rescan_cb(NULL);
         lvgl_port_unlock();
     }
     ESP_LOGI(TAG, "discovery: %s", msg);
-    s_scanning = false;
     vTaskDelete(NULL);
 }
 
@@ -753,11 +791,23 @@ static void page_cb(lv_event_t *e)
 static void rescan_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_scanning) return;
+    if (s_scanning) {
+        /* Stop the one in flight and run this one when it has let go. */
+        s_scan_abort    = true;
+        s_rescan_wanted = true;
+        label_set_if_changed(s_status, "scanning...");
+        text_color_if_changed(s_status, COL_DIM);
+        return;
+    }
     const cfg_endpoint_t *ep = config_endpoint_by_id(s_pending_ep ? s_pending_ep
                                                                    : s_ep_id);
     strncpy(s_scan_url, ep ? ep->url : "", sizeof(s_scan_url) - 1);
     s_scan_url[sizeof(s_scan_url) - 1] = '\0';
+    s_scan_auth[0] = '\0';
+    if (ep && ep->auth != AUTH_NONE) {
+        secrets_ep_auth_header(ep->id, (int)ep->auth, s_scan_auth,
+                               sizeof(s_scan_auth));
+    }
     s_scanning = true;
     s_cat_n = 0;
     s_ser_n = 0;
@@ -765,7 +815,13 @@ static void rescan_cb(lv_event_t *e)
     s_drill = -1;
     label_set_if_changed(s_status, "scanning...");
     text_color_if_changed(s_status, COL_DIM);
-    xTaskCreate(discover_task, "discover", 8192, NULL, 4, NULL);
+    if (xTaskCreate(discover_task, "discover", 8192, NULL, 4, NULL) != pdPASS) {
+        /* Nothing else clears the flag, and with it set every later scan
+         * and every endpoint pick is refused until reboot. */
+        s_scanning = false;
+        label_set_if_changed(s_status, "out of memory");
+        text_color_if_changed(s_status, COL_WARN);
+    }
 }
 
 /* ------------------------------------------------------ endpoint picker */
@@ -962,8 +1018,8 @@ static void close_cb(lv_event_t *e)
 
     /* The catalog is a browsing-time structure; holding ~150KB of PSRAM for a
      * screen nobody is looking at is pure waste. */
-    if (s_cat) { heap_caps_free(s_cat); s_cat = NULL; s_cat_n = 0; }
-    if (s_ser) { heap_caps_free(s_ser); s_ser = NULL; s_ser_n = 0; }
+    if (s_scanning) { s_scan_abort = true; s_rescan_wanted = false; }
+    else            catalog_free();
     s_level = 0; s_drill = -1;
 
     if (s_select_mode) {
@@ -1036,16 +1092,18 @@ void ui_browser_open(uint8_t screen, void (*on_close)(void))
 static void browser_build(const char *heading)
 {
 
-    s_cat = heap_caps_malloc(sizeof(cat_entry_t) * CAT_MAX_NAMES, MALLOC_CAP_SPIRAM);
-    s_ser = heap_caps_malloc(sizeof(ser_entry_t) * CAT_MAX_SERIES, MALLOC_CAP_SPIRAM);
+    /* A scan left running by the last close still owns the catalog; it is
+     * reused, and the rescan below replaces that scan when it stops. */
+    if (!s_scanning) {
+        catalog_free();
+        s_cat = heap_caps_malloc(sizeof(cat_entry_t) * CAT_MAX_NAMES, MALLOC_CAP_SPIRAM);
+        s_ser = heap_caps_malloc(sizeof(ser_entry_t) * CAT_MAX_SERIES, MALLOC_CAP_SPIRAM);
+    }
     if (s_cat == NULL || s_ser == NULL) {
-        if (s_cat) { heap_caps_free(s_cat); s_cat = NULL; }
-        if (s_ser) { heap_caps_free(s_ser); s_ser = NULL; }
+        if (!s_scanning) catalog_free();
         ui_toast("Not enough memory to browse", SEV_CRIT, 3000);
         return;
     }
-    s_cat_n = 0;
-    s_ser_n = 0;
     s_level = 0;
     s_drill = -1;
     s_page = 0;
@@ -1123,10 +1181,20 @@ static void browser_build(const char *heading)
         char opts[CFG_MAX_ENDPOINTS * (CFG_NAME_MAX + 1)];
         size_t w = 0;
         int sel = 0;
+        opts[0] = '\0';
         for (int i = 0; i < cfg->n_endpoints && i < CFG_MAX_ENDPOINTS; i++) {
             const cfg_endpoint_t *ep = &cfg->endpoints[i];
-            w += (size_t)snprintf(opts + w, sizeof(opts) - w, "%s%s",
-                                  i ? "\n" : "", ep->name[0] ? ep->name : ep->url);
+            /* Cut to the width the buffer was sized for: an unnamed endpoint
+             * falls back to its URL, which is eight times longer, and the
+             * running offset then walked off the end of the array. */
+            char one[CFG_NAME_MAX];
+            strncpy(one, ep->name[0] ? ep->name : ep->url, sizeof(one) - 1);
+            one[sizeof(one) - 1] = '\0';
+            for (char *c = one; *c; c++) if (*c == '\n') *c = ' ';
+            int nw = snprintf(opts + w, sizeof(opts) - w, "%s%s",
+                              i ? "\n" : "", one);
+            if (nw < 0 || (size_t)nw >= sizeof(opts) - w) { opts[w] = '\0'; break; }
+            w += (size_t)nw;
             s_dd_ids[i] = ep->id;
             if (ep->id == s_ep_id) sel = i;
         }
