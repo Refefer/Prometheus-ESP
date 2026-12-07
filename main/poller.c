@@ -5,6 +5,7 @@
 #include "poller_terms.h"
 #include "prom_ident.h"
 #include "prom_text.h"
+#include "secrets.h"
 #include "ui_fmt.h"
 #include "wifi_mgr.h"
 
@@ -67,6 +68,9 @@ typedef struct {
     /* One per row, so a multi panel's rows honour the same window its single
      * value would have. */
     win_ring_t   child_win[POLLER_MAX_CHILDREN];
+    /* And one formatter state per row, for the reason the panel has one: a
+     * value near a prefix boundary otherwise flaps between 999 and 1.00k. */
+    fmt_state_t  child_fmt[POLLER_MAX_CHILDREN];
     uint8_t      n_child;
     uint8_t      order[POLLER_MAX_CHILDREN];
     uint8_t      resort_in;
@@ -101,6 +105,11 @@ typedef struct {
     /* New, or its URL changed in the last reload: whatever status it had is
      * about another target. */
     bool     retargeted;
+    /* The complete Authorization value, built at reload from the secret in
+     * NVS; empty when the endpoint has none. Hashed so a changed credential
+     * drops the cached connection like a changed URL does. */
+    uint32_t auth_hash;
+    char     auth[SECRETS_AUTH_HEADER_MAX];
 } ep_rt_t;
 
 static ep_rt_t *s_ep;
@@ -146,7 +155,8 @@ static void  psram_free(void *p)   { heap_caps_free(p); }
 /*
  * Glob match over a label VALUE: '*' stands for any run of characters.
  *
- * Only '*' is supported, and only in values. That covers mode="prefill_*"
+ * Only '*' is supported, and only in values -- '?' is an ordinary character,
+ * as it is in a Prometheus label. That covers mode="prefill_*"
  * and instance="node-*", which is what selecting a set of series actually
  * needs; a full regex engine would be several times the code for cases nobody
  * has asked for.
@@ -156,8 +166,8 @@ static bool glob_match(const char *pat, uint16_t plen,
 {
     uint16_t p = 0, sIdx = 0, star = 0xFFFF, mark = 0;
     while (sIdx < slen) {
-        if (p < plen && (pat[p] == '?' || pat[p] == str[sIdx])) { p++; sIdx++; }
-        else if (p < plen && pat[p] == '*') { star = p++; mark = sIdx; }
+        if (p < plen && pat[p] == '*') { star = p++; mark = sIdx; }
+        else if (p < plen && pat[p] == str[sIdx]) { p++; sIdx++; }
         else if (star != 0xFFFF) { p = (uint16_t)(star + 1); sIdx = ++mark; }
         else return false;
     }
@@ -236,7 +246,9 @@ static double term_reduced(const term_rt_t *tm)
 
 /*
  * Name a child by the labels that actually distinguish it -- the ones the
- * term's filter does not already pin.
+ * term's filter does not already pin to one value. A label the filter globs
+ * is not pinned: mode="prefill_*" is exactly the label that tells the rows
+ * apart, and leaving it out named every one of them "value".
  */
 static void child_label_of(const prom_sample_t *s, const term_rt_t *tm,
                            char *out, size_t cap)
@@ -248,7 +260,12 @@ static void child_label_of(const prom_sample_t *s, const term_rt_t *tm,
         for (uint8_t j = 0; j < tm->n_labels; j++) {
             if (s->labels[i].key_len == tm->labels[j].key_len &&
                 memcmp(s->labels[i].key, tm->labels[j].key,
-                       s->labels[i].key_len) == 0) { pinned = true; break; }
+                       s->labels[i].key_len) == 0) {
+                pinned = !(tm->has_glob &&
+                           memchr(tm->labels[j].val, '*',
+                                  tm->labels[j].val_len) != NULL);
+                break;
+            }
         }
         if (pinned) continue;
         if (o > 0 && o + 1 < cap) out[o++] = ' ';
@@ -317,9 +334,14 @@ static bool on_sample(void *ctx, const prom_sample_t *s)
                     w->sc_n_matched++;
                     if (w->sc_n_child >= POLLER_MAX_CHILDREN) continue;
                     slot = w->sc_n_child++;
+                    memset(w->sc_child_label[slot], 0, POLLER_CHILD_LABEL);
                     strncpy(w->sc_child_label[slot], key, POLLER_CHILD_LABEL - 1);
+                    w->sc_child_value[slot] = 0;
                 }
-                w->sc_child_value[slot] = s->value.num;
+                /* Summed, not assigned: two series whose names collide (they
+                 * differ only past the label's width) are one row, and its
+                 * value is both of them rather than whichever came last. */
+                w->sc_child_value[slot] += s->value.num;
                 tm->seen = true;
                 continue;
             }
@@ -353,12 +375,15 @@ static bool feed_chunk(void *ctx, const char *data, size_t len)
 static bool win_step(win_ring_t *w, double v, int64_t t, uint16_t window_s,
                      float *out, bool *restarted)
 {
-    uint8_t newest = (uint8_t)((w->head + TERM_WIN_MAX - 1) % TERM_WIN_MAX);
-    if (w->n > 0 && v < w->v[newest]) {
+    if (w->has_prev && v < w->prev_v) {
         w->n = 0;
         w->valid = false;
         if (restarted) *restarted = true;
     }
+    w->prev_v   = v;
+    w->has_prev = true;
+
+    uint8_t newest = (uint8_t)((w->head + TERM_WIN_MAX - 1) % TERM_WIN_MAX);
 
     int64_t spacing = ((int64_t)window_s * 1000) / (TERM_WIN_MAX - 1);
     if (w->n == 0 || (t - w->t[newest]) >= spacing) {
@@ -443,7 +468,9 @@ static double term_value(term_rt_t *tm, int64_t t, int64_t max_gap_ms,
             memcpy(use, tm->cum, sizeof(double) * (size_t)tm->nb);
         }
 
+        tm->use_ok = ready;
         if (!ready) { *warming = true; return NAN; }
+        memcpy(tm->use, use, sizeof(double) * (size_t)tm->nb);
         return prom_hist_quantile((double)tm->q, tm->le, use, tm->nb);
     }
 
@@ -514,8 +541,12 @@ static void compute_row(watch_rt_t *w, poller_metric_t *m, int64_t t,
             }
             if (slot < 0 && w->n_child < POLLER_MAX_CHILDREN) {
                 slot = w->n_child++;
+                memset(w->child_key[slot], 0, POLLER_CHILD_LABEL);
                 strncpy(w->child_key[slot], w->sc_child_label[k],
                         POLLER_CHILD_LABEL - 1);
+                memset(&w->child_rate[slot], 0, sizeof(w->child_rate[slot]));
+                memset(&w->child_win[slot],  0, sizeof(w->child_win[slot]));
+                memset(&w->child_fmt[slot],  0, sizeof(w->child_fmt[slot]));
             }
 
             double cv = NAN;
@@ -543,11 +574,14 @@ static void compute_row(watch_rt_t *w, poller_metric_t *m, int64_t t,
                     POLLER_CHILD_LABEL - 1);
             m->child_value[k] = isfinite(cv) ? (float)cv : 0.0f;
             if (isfinite(cv)) {
-                fmt_state_t fs = {0};
+                /* A row with no slot of its own (more series than the tile
+                 * keeps state for) formats statelessly, as before. */
+                fmt_state_t fs0 = {0};
+                fmt_state_t *fs = slot >= 0 ? &w->child_fmt[slot] : &fs0;
                 char suf[12]; bool numeric;
                 fmt_style_t csy = { w->fmt, w->unit, w->scale, w->group,
                                     w->prefix, w->suffix };
-                ui_fmt_value(cv, &csy, &fs,
+                ui_fmt_value(cv, &csy, fs,
                              m->child_num[k], sizeof(m->child_num[k]),
                              suf, sizeof(suf), &numeric);
             } else {
@@ -557,12 +591,33 @@ static void compute_row(watch_rt_t *w, poller_metric_t *m, int64_t t,
         m->n_children = w->sc_n_child;
         m->n_matched  = w->sc_n_matched ? w->sc_n_matched : w->sc_n_child;
 
+        /*
+         * The held order is about the rows of an earlier scrape. If the set
+         * has changed size since, it may name rows that no longer exist or
+         * name one twice, and sorting from that draws a series twice and
+         * another never. Anything but a permutation of the rows in hand
+         * starts again from the identity, and is ranked now.
+         */
+        {
+            bool seen_row[POLLER_MAX_CHILDREN] = { false };
+            bool perm = true;
+            for (int a = 0; a < m->n_children; a++) {
+                uint8_t o = w->order[a];
+                if (o >= m->n_children || seen_row[o]) { perm = false; break; }
+                seen_row[o] = true;
+            }
+            if (!perm) {
+                for (int a = 0; a < POLLER_MAX_CHILDREN; a++) w->order[a] = (uint8_t)a;
+                w->resort_in = 0;
+            }
+        }
+
         /* Rank by value but hold the order for about a minute: re-sorting
          * every poll makes rows leapfrog and you cannot follow one long
          * enough to read it. */
         if (w->resort_in == 0) {
             for (int a = 1; a < m->n_children; a++) {
-                uint8_t keyi = (uint8_t)a;
+                uint8_t keyi = w->order[a];
                 int b = a - 1;
                 while (b >= 0 &&
                        m->child_value[w->order[b]] < m->child_value[keyi]) {
@@ -575,10 +630,7 @@ static void compute_row(watch_rt_t *w, poller_metric_t *m, int64_t t,
         } else {
             w->resort_in--;
         }
-        for (int a = 0; a < m->n_children; a++) {
-            if (w->order[a] >= m->n_children) w->order[a] = (uint8_t)a;
-            m->child_order[a] = w->order[a];
-        }
+        for (int a = 0; a < m->n_children; a++) m->child_order[a] = w->order[a];
 
         double sum = 0;
         for (int k = 0; k < m->n_children; k++) sum += m->child_value[k];
@@ -622,23 +674,44 @@ static void compute_row(watch_rt_t *w, poller_metric_t *m, int64_t t,
 
         /* Histogram distribution, for the tile that draws one. */
         term_rt_t *t0 = &w->terms[0];
-        if (w->op == OP_NONE && t0->q > 0.0f && t0->nb >= 2) {
-            m->p50 = (float)prom_hist_quantile(0.50, t0->le, t0->cum, t0->nb);
-            m->p90 = (float)prom_hist_quantile(0.90, t0->le, t0->cum, t0->nb);
-            m->p99 = (float)prom_hist_quantile(0.99, t0->le, t0->cum, t0->nb);
-            double total = t0->cum[t0->nb - 1];
+        /*
+         * From t0->use, which is what the headline quantile was taken from:
+         * the window's observations when the term has a window. Reading cum
+         * here instead made the tile's bars and p50/p90/p99 all-time while
+         * the number above them was the last five minutes.
+         */
+        if (w->op == OP_NONE && t0->q > 0.0f && t0->nb >= 2 && t0->use_ok) {
+            const double *d = t0->use;
+            int nb = t0->nb;
+            m->p50 = (float)prom_hist_quantile(0.50, t0->le, d, nb);
+            m->p90 = (float)prom_hist_quantile(0.90, t0->le, d, nb);
+            m->p99 = (float)prom_hist_quantile(0.99, t0->le, d, nb);
+            double total = d[nb - 1];
             if (total > 0) {
-                int keep = t0->nb < POLLER_MAX_BUCKETS ? t0->nb
-                                                       : POLLER_MAX_BUCKETS;
+                /*
+                 * More buckets than the tile can draw are thinned evenly
+                 * rather than cut off at the low end: every kept bar takes
+                 * the observations of the bounds skipped before it, the last
+                 * finite bound is always kept so the axis still reaches the
+                 * histogram's real top, and the final bar is everything
+                 * above that.
+                 */
+                int finite = isinf(t0->le[nb - 1]) ? nb - 1 : nb;
+                int bars   = finite < POLLER_MAX_BUCKETS - 1 ? finite
+                                                             : POLLER_MAX_BUCKETS - 1;
                 double prev = 0;
-                for (int b = 0; b < keep; b++) {
-                    bool last = (b == keep - 1);
-                    double cum = last ? total : t0->cum[b];
-                    m->bucket_le[b]    = last ? (float)INFINITY : (float)t0->le[b];
-                    m->bucket_share[b] = (float)((cum - prev) / total);
-                    prev = cum;
+                int out = 0;
+                for (int j = 0; j < bars; j++) {
+                    int src = (int)(((int64_t)(j + 1) * finite) / bars) - 1;
+                    m->bucket_le[out]    = (float)t0->le[src];
+                    m->bucket_share[out] = (float)((d[src] - prev) / total);
+                    prev = d[src];
+                    out++;
                 }
-                m->n_buckets = (uint8_t)keep;
+                m->bucket_le[out]    = (float)INFINITY;
+                m->bucket_share[out] = (float)((total - prev) / total);
+                out++;
+                m->n_buckets = (uint8_t)out;
                 m->has_hist  = true;
             }
         }
@@ -701,7 +774,9 @@ static const char *state_word(const poller_metric_t *m)
  * snapshot to match), so row i is watch i throughout.
  *
  * `ei` < 0 publishes a status to every endpoint without scraping any -- the
- * "waiting for wi-fi" case.
+ * "waiting for wi-fi" case. No row is touched then: the link being down for
+ * a second says nothing about the numbers, and blanking them threw away
+ * readings that could not be recovered until each endpoint's next turn.
  */
 static void publish_ep(int ei, bool ok, const char *status, uint32_t latency_ms,
                        const prom_text_stats_t *st, uint64_t bytes)
@@ -718,11 +793,11 @@ static void publish_ep(int ei, bool ok, const char *status, uint32_t latency_ms,
 
     int64_t t = now_ms();
 
-    for (int i = 0; i < s_watch_n && i < POLLER_MAX_WATCH; i++) {
+    for (int i = 0; ei >= 0 && i < s_watch_n && i < POLLER_MAX_WATCH; i++) {
         watch_rt_t      *w = &s_watch[i];
         poller_metric_t *m = &next.m[i];
-        if (ei >= 0 && w->ep_idx != ei) continue;
-        if (ok && ei >= 0) {
+        if (w->ep_idx != ei) continue;
+        if (ok) {
             int64_t gap = (int64_t)s_ep[ei].interval_s * 3000;
             compute_row(w, m, t, gap);
         } else {
@@ -747,7 +822,9 @@ static void publish_ep(int ei, bool ok, const char *status, uint32_t latency_ms,
             if (n < 0) break;
             w += (size_t)n;
         }
-        if (line[0]) ESP_LOGI(TAG, "[%s] %s", s_ep[ei].url, line);
+        char lurl[200];
+        if (line[0]) ESP_LOGI(TAG, "[%s] %s",
+                              http_url_for_log(s_ep[ei].url, lurl, sizeof(lurl)), line);
     }
 
     for (int e = 0; e < next.n_ep; e++) {
@@ -793,8 +870,8 @@ static void scrape_ep(int ei, prom_text_parser_t *parser)
 
     s_cur_ep = ei;
     http_result_t res;
-    http_get_stream(ei, ep->url, NULL, feed_chunk, parser,
-                    ep->timeout_ms ? ep->timeout_ms : 8000, &res);
+    http_get_stream(ei, ep->url, ep->auth[0] ? ep->auth : NULL, feed_chunk,
+                    parser, ep->timeout_ms ? ep->timeout_ms : 8000, &res);
     prom_text_stats_t st;
     prom_text_finish(parser, &st);
     s_cur_ep = -1;
@@ -816,11 +893,14 @@ static void scrape_ep(int ei, prom_text_parser_t *parser)
         /* 200 with nothing parseable almost always means the URL points
          * at a web page rather than an exporter. */
         publish_ep(ei, false, "no metrics found", res.duration_ms, &st, res.bytes);
-        ESP_LOGW(TAG, "%s: 200 but 0 samples from %u bytes", ep->url,
+        char lurl[200];
+        ESP_LOGW(TAG, "%s: 200 but 0 samples from %u bytes",
+                 http_url_for_log(ep->url, lurl, sizeof(lurl)),
                  (unsigned)res.bytes);
     } else {
-        publish_ep(ei, false, http_err_text(res.klass), res.duration_ms, &st,
-                   res.bytes);
+        char why[24];
+        publish_ep(ei, false, http_result_text(&res, why, sizeof(why)),
+                   res.duration_ms, &st, res.bytes);
     }
 
     /* Per-endpoint backoff, so one exporter that is down is asked less often
@@ -928,12 +1008,20 @@ esp_err_t poller_start(void)
      * preempts nothing that draws. 8KB covers TLS handshake depth with room. */
     BaseType_t rc = xTaskCreatePinnedToCore(poller_task, "poller", 8192, NULL,
                                             5, &s_task, 0);
-    return rc == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    if (rc != pdPASS) {
+        /* s_mux is what "already running" is read from above; left behind,
+         * every later call would report success with no task to do the work. */
+        vSemaphoreDelete(s_mux);
+        s_mux  = NULL;
+        s_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
-void poller_snapshot(poller_snap_t *out)
+bool poller_snapshot(poller_snap_t *out)
 {
-    if (out == NULL) return;
+    if (out == NULL) return false;
 
     /*
      * The UI is built before the poller task starts, so this must be safe
@@ -941,13 +1029,16 @@ void poller_snapshot(poller_snap_t *out)
      */
     if (s_mux == NULL) {
         memset(out, 0, sizeof(*out));
-        return;
+        return false;
     }
-
-    if (xSemaphoreTake(s_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
-        *out = s_snap;
-        xSemaphoreGive(s_mux);
-    }
+    /* On a timeout *out is left exactly as it was. The dashboard hands in
+     * the copy it drew last time and keeps drawing it; zeroing it here would
+     * blank every tile for a frame whenever the poller was mid-commit. A
+     * caller with fresh memory zeroes it first -- see the header. */
+    if (xSemaphoreTake(s_mux, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    *out = s_snap;
+    xSemaphoreGive(s_mux);
+    return true;
 }
 
 const poller_ep_status_t *poller_ep_status(const poller_snap_t *snap,
@@ -1062,6 +1153,7 @@ static bool carry_state(watch_rt_t *w, watch_rt_t *old)
         memcpy(w->child_key,  old->child_key,  sizeof(w->child_key));
         memcpy(w->child_rate, old->child_rate, sizeof(w->child_rate));
         memcpy(w->child_win,  old->child_win,  sizeof(w->child_win));
+        memcpy(w->child_fmt,  old->child_fmt,  sizeof(w->child_fmt));
         memcpy(w->order,      old->order,      sizeof(w->order));
         w->n_child   = old->n_child;
         w->resort_in = old->resort_in;
@@ -1085,11 +1177,19 @@ static uint32_t url_hash(const char *u)
 static bool reload_endpoints(const config_t *c)
 {
     static ep_rt_t *prev;
-    if (s_ep == NULL) {
+    if (s_ep == NULL || prev == NULL) {
+        /* Both or neither: one of the pair left behind would pass the check
+         * above next time and the other would be dereferenced as NULL. */
+        heap_caps_free(s_ep);
+        heap_caps_free(prev);
         s_ep = heap_caps_calloc(CFG_MAX_ENDPOINTS, sizeof(ep_rt_t), MALLOC_CAP_SPIRAM);
         prev = heap_caps_calloc(CFG_MAX_ENDPOINTS, sizeof(ep_rt_t), MALLOC_CAP_SPIRAM);
+        s_ep_n = 0;
         if (s_ep == NULL || prev == NULL) {
             ESP_LOGE(TAG, "cannot allocate the endpoint table");
+            heap_caps_free(s_ep);
+            heap_caps_free(prev);
+            s_ep = prev = NULL;
             return false;
         }
     }
@@ -1101,10 +1201,21 @@ static bool reload_endpoints(const config_t *c)
     int64_t now = now_ms();
     for (int e = 0; e < c->n_endpoints && s_ep_n < CFG_MAX_ENDPOINTS; e++) {
         const cfg_endpoint_t *ce = &c->endpoints[e];
+        /* Switched off: not polled, and its tiles read "no data" rather than
+         * going on showing what it last said. */
+        if (!ce->enabled) continue;
         ep_rt_t *ep = &s_ep[s_ep_n];
         ep->id = ce->id;
         strncpy(ep->url, ce->url, sizeof(ep->url) - 1);
         ep->url_hash   = url_hash(ep->url);
+        if (ce->auth != AUTH_NONE &&
+            secrets_ep_auth_header(ce->id, (int)ce->auth, ep->auth,
+                                   sizeof(ep->auth)) != ESP_OK) {
+            ESP_LOGW(TAG, "endpoint %u wants credentials and none are stored",
+                     (unsigned)ce->id);
+            ep->auth[0] = '\0';
+        }
+        ep->auth_hash  = url_hash(ep->auth);
         ep->interval_s = cfg_endpoint_interval_s(c, ce);
         ep->timeout_ms = ce->timeout_ms ? ce->timeout_ms : 8000;
         ep->next_due_ms = now;
@@ -1124,6 +1235,7 @@ static bool reload_endpoints(const config_t *c)
         /* Slot i now belongs to this endpoint; any other target's socket in
          * it would be reused against the wrong host. */
         if (s_ep_n >= prev_n || prev[s_ep_n].url_hash != ep->url_hash ||
+            prev[s_ep_n].auth_hash != ep->auth_hash ||
             prev[s_ep_n].timeout_ms != ep->timeout_ms) {
             http_drop_slot(s_ep_n);
         }
@@ -1152,7 +1264,12 @@ static void reload_watches(void)
      * subset for exactly that reason and lost everything it left behind.
      * PSRAM is the resource we have.
      */
-    if (s_watch == NULL) {
+    if (s_watch == NULL || s_watch_prev == NULL || s_rows_tmp == NULL) {
+        /* All three or none, and retried whole next time. */
+        heap_caps_free(s_watch);
+        heap_caps_free(s_watch_prev);
+        heap_caps_free(s_rows_tmp);
+        s_watch_n = 0;
         s_watch = heap_caps_calloc(POLLER_MAX_WATCH, sizeof(watch_rt_t),
                                    MALLOC_CAP_SPIRAM);
         s_watch_prev = heap_caps_calloc(POLLER_MAX_WATCH, sizeof(watch_rt_t),
@@ -1161,11 +1278,27 @@ static void reload_watches(void)
                                       MALLOC_CAP_SPIRAM);
         if (s_watch == NULL || s_watch_prev == NULL || s_rows_tmp == NULL) {
             ESP_LOGE(TAG, "cannot allocate the watch list");
-            s_watch_n = 0;
+            heap_caps_free(s_watch);
+            heap_caps_free(s_watch_prev);
+            heap_caps_free(s_rows_tmp);
+            s_watch = s_watch_prev = NULL;
+            s_rows_tmp = NULL;
+            /* Ask again: the generation was consumed before this ran, so
+             * without the flag a transient shortage would be permanent. */
+            s_reload_req = true;
             return;
         }
     }
-    if (!reload_endpoints(c)) { s_watch_n = 0; return; }
+    /* Under the config's lock from here until the watch list is built: a
+     * push replaces the whole struct, and a list built from half of each
+     * would be latched until the next edit. Released before s_mux is taken. */
+    config_lock();
+    if (!reload_endpoints(c)) {
+        config_unlock();
+        s_watch_n = 0;
+        s_reload_req = true;
+        return;
+    }
 
     watch_rt_t *prev = s_watch;
     int prev_n = s_watch_n;
@@ -1260,6 +1393,7 @@ static void reload_watches(void)
         s_ep[ei].n_watches++;
         s_watch_n++;
     }
+    config_unlock();
 
     /*
      * Bring the snapshot into the new watch order. A row whose watch carried

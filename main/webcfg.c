@@ -416,7 +416,27 @@ static esp_err_t get_status(httpd_req_t *req)
 {
     char ip[16] = ""; int8_t rssi = 0;
     wifi_mgr_info(ip, sizeof(ip), &rssi);
-    const config_t *c = config_get();
+
+    /* What this needs of the config, copied under its lock: the handler
+     * sends over the network between reads, and a push may replace the whole
+     * struct meanwhile. */
+    struct { uint16_t id; char name[CFG_NAME_MAX]; } eps[CFG_MAX_ENDPOINTS];
+    int n_eps = 0;
+    unsigned n_panels;
+    char tz[sizeof(((config_t *)0)->device.tz) * 2];
+    config_lock();
+    {
+        const config_t *c = config_get();
+        n_panels = c->n_panels;
+        json_escape(c->device.tz, tz, sizeof(tz));
+        for (int i = 0; i < c->n_endpoints && i < CFG_MAX_ENDPOINTS; i++) {
+            eps[n_eps].id = c->endpoints[i].id;
+            memcpy(eps[n_eps].name, c->endpoints[i].name, CFG_NAME_MAX);
+            eps[n_eps].name[CFG_NAME_MAX - 1] = '\0';
+            n_eps++;
+        }
+    }
+    config_unlock();
 
     /* Whether the clock has been set is a thing you want to know from here:
      * it is the one piece of device state with no other readout. */
@@ -432,13 +452,13 @@ static esp_err_t get_status(httpd_req_t *req)
              "\"clock\":\"%s\",\"tz\":\"%s\",\"endpoints\":[",
              ip, (int)rssi,
              (unsigned long long)(esp_timer_get_time() / 1000000),
-             (unsigned)c->n_panels,
+             n_panels,
              (unsigned)CFG_SCHEMA_VERSION,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)sysmon_sram_min(),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              sysmon_cpu_pct(0), sysmon_cpu_pct(1),
-             clk[0] ? clk : "unsynced", c->device.tz);
+             clk[0] ? clk : "unsynced", tz);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr_chunk(req, out);
 
@@ -448,11 +468,13 @@ static esp_err_t get_status(httpd_req_t *req)
      * snapshot is ~7KB, so it is borrowed from PSRAM rather than taken from
      * this task's stack or from internal SRAM for good.
      */
-    poller_snap_t *snap = heap_caps_malloc(sizeof(*snap), MALLOC_CAP_SPIRAM);
+    /* calloc: on a lock timeout the snapshot is left as handed in, and what
+     * is handed in here is fresh heap. */
+    poller_snap_t *snap = heap_caps_calloc(1, sizeof(*snap), MALLOC_CAP_SPIRAM);
     if (snap) poller_snapshot(snap);
     int64_t now = esp_timer_get_time() / 1000;
-    for (int i = 0; i < c->n_endpoints; i++) {
-        const cfg_endpoint_t *e = &c->endpoints[i];
+    for (int i = 0; i < n_eps; i++) {
+        const __typeof__(eps[0]) *e = &eps[i];
         const poller_ep_status_t *es = snap ? poller_ep_status(snap, e->id) : NULL;
         char name[CFG_NAME_MAX * 2], st[112];
         json_escape(e->name, name, sizeof(name));
@@ -564,8 +586,12 @@ static esp_err_t get_metrics_seen(httpd_req_t *req)
 {
     if (!authorised(req)) return deny(req);
 
+    /* The config is read under its lock, and everything the scrape needs is
+     * copied out before the lock goes: it takes seconds. */
+    config_lock();
     const config_t *c = config_get();
     if (c->n_endpoints == 0) {
+        config_unlock();
         httpd_resp_set_status(req, "409 Conflict");
         httpd_resp_sendstr(req, "{\"error\":\"no endpoint configured\"}\n");
         return ESP_OK;
@@ -584,9 +610,10 @@ static esp_err_t get_metrics_seen(httpd_req_t *req)
                 w += (size_t)snprintf(ids + w, sizeof(ids) - w, "%s%u",
                                       i ? ", " : "", (unsigned)c->endpoints[i].id);
             }
+            config_unlock();
             char out[128];
-            snprintf(out, sizeof(out), "{\"error\":\"there is no endpoint %s; "
-                     "the endpoint ids are: %s\"}\n", v, ids);
+            snprintf(out, sizeof(out), "{\"error\":\"there is no endpoint %u; "
+                     "the endpoint ids are: %s\"}\n", (unsigned)atoi(v), ids);
             httpd_resp_set_status(req, "404 Not Found");
             httpd_resp_sendstr(req, out);
             return ESP_OK;
@@ -598,10 +625,25 @@ static esp_err_t get_metrics_seen(httpd_req_t *req)
     strncpy(url, ep->url, sizeof(url) - 1);
     url[sizeof(url) - 1] = '\0';
     uint16_t ep_id = ep->id;
+    int auth_kind  = (int)ep->auth;
+    config_unlock();
+
+    /* The same credential the poller sends, or this reports 401 for an
+     * endpoint the dashboard is reading perfectly well. */
+    char *auth = NULL;
+    if (auth_kind != AUTH_NONE) {
+        auth = heap_caps_malloc(SECRETS_AUTH_HEADER_MAX, MALLOC_CAP_SPIRAM);
+        if (auth && secrets_ep_auth_header(ep_id, auth_kind, auth,
+                                           SECRETS_AUTH_HEADER_MAX) != ESP_OK) {
+            heap_caps_free(auth);
+            auth = NULL;
+        }
+    }
 
     seen_ctx_t ctx = { .v = heap_caps_malloc(sizeof(seen_t) * SEEN_MAX_NAMES,
                                              MALLOC_CAP_SPIRAM), .n = 0 };
     if (ctx.v == NULL) {
+        if (auth) heap_caps_free(auth);
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_sendstr(req, "{\"error\":\"out of memory\"}\n");
         return ESP_OK;
@@ -614,9 +656,13 @@ static esp_err_t get_metrics_seen(httpd_req_t *req)
     if (p) {
         /* Slot -1: a one-shot connection, so interrogating never disturbs the
          * socket the live poller is using. */
-        http_get_stream(-1, url, NULL, seen_chunk, p, 12000, &res);
+        http_get_stream(-1, url, auth, seen_chunk, p, 12000, &res);
         prom_text_finish(p, &st);
         prom_text_free(p);
+    }
+    if (auth) {
+        memset(auth, 0, SECRETS_AUTH_HEADER_MAX);
+        heap_caps_free(auth);
     }
 
     if (res.klass != HTTP_ERR_NONE) {
@@ -748,6 +794,86 @@ static esp_err_t get_screenshot(httpd_req_t *req)
  * is a value that will be accepted -- documentation that drifts from the
  * parser is worse than none.
  */
+/*
+ * POST /endpoints/<id>/auth -- store the credential an endpoint is scraped
+ * with. The body is the credential itself: the token for Bearer, or
+ * user:password for Basic; which of the two is the endpoint's "auth" in the
+ * config. An empty body removes it. Write-only: nothing reads it back.
+ */
+#define WEBCFG_MAX_CRED 512
+
+static esp_err_t post_ep_auth(httpd_req_t *req)
+{
+    if (!authorised(req)) return deny(req);
+    httpd_resp_set_type(req, "application/json");
+
+    unsigned id = 0;
+    char tail[8] = "";
+    if (sscanf(req->uri, "/endpoints/%u/%7[a-z]", &id, tail) != 2 ||
+        strcmp(tail, "auth") != 0 || id == 0 || id > 65535) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_sendstr(req, "{\"error\":\"POST /endpoints/<id>/auth\"}\n");
+        return ESP_OK;
+    }
+
+    config_lock();
+    const cfg_endpoint_t *ep = config_endpoint_by_id((uint16_t)id);
+    int kind = ep ? (int)ep->auth : -1;
+    config_unlock();
+    if (kind < 0) {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_sendstr(req, "{\"error\":\"no such endpoint\"}\n");
+        return ESP_OK;
+    }
+    if (req->content_len > WEBCFG_MAX_CRED) {
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        httpd_resp_sendstr(req, "{\"error\":\"a credential is at most 512 bytes\"}\n");
+        return ESP_OK;
+    }
+
+    char *cred = heap_caps_calloc(1, WEBCFG_MAX_CRED + 1, MALLOC_CAP_SPIRAM);
+    if (cred == NULL) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_sendstr(req, "{\"error\":\"out of memory\"}\n");
+        return ESP_OK;
+    }
+    int got = 0;
+    while (got < (int)req->content_len) {
+        int r = httpd_req_recv(req, cred + got, req->content_len - (size_t)got);
+        if (r <= 0) {
+            heap_caps_free(cred);
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) httpd_resp_send_408(req);
+            return ESP_FAIL;
+        }
+        got += r;
+    }
+    /* A trailing newline is what `curl -d @file` and `echo |` both add. */
+    while (got > 0 && (cred[got - 1] == '\n' || cred[got - 1] == '\r')) got--;
+    cred[got] = '\0';
+
+    esp_err_t rc = got ? secrets_set_ep_auth((uint16_t)id, cred)
+                       : secrets_del_ep_auth((uint16_t)id);
+    memset(cred, 0, WEBCFG_MAX_CRED + 1);
+    heap_caps_free(cred);
+
+    if (rc != ESP_OK) {
+        httpd_resp_set_status(req, "507 Insufficient Storage");
+        httpd_resp_sendstr(req, "{\"error\":\"the credential could not be stored\"}\n");
+        return ESP_OK;
+    }
+    poller_reload();
+
+    char out[160];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"ep\":%u,\"stored\":%s%s}\n", id,
+             got ? "true" : "false",
+             got && kind == AUTH_NONE
+                 ? ",\"note\":\"the endpoint's auth is 0, so nothing is sent; "
+                   "set it to 1 (Bearer) or 2 (Basic)\""
+                 : "");
+    httpd_resp_sendstr(req, out);
+    return ESP_OK;
+}
+
 static esp_err_t get_index(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json");
@@ -762,6 +888,7 @@ static esp_err_t get_index(httpd_req_t *req)
 "    { \"method\": \"GET\",    \"path\": \"/config\",                  \"auth\": true,  \"desc\": \"the whole running configuration\" },\n"
 "    { \"method\": \"POST\",   \"path\": \"/config\",                  \"auth\": true,  \"desc\": \"replace it; validated whole or rejected\" },\n"
 "    { \"method\": \"GET\",    \"path\": \"/metrics-seen?ep={id}\",    \"auth\": true,  \"desc\": \"what an endpoint currently exposes; without ep, the first endpoint\" },\n"
+"    { \"method\": \"POST\",   \"path\": \"/endpoints/{id}/auth\",     \"auth\": true,  \"desc\": \"store the Bearer token or user:password an endpoint is scraped with; an empty body removes it\" },\n"
 "    { \"method\": \"GET\",    \"path\": \"/layouts\",                 \"auth\": true,  \"desc\": \"stored layouts and which is active\" },\n"
 "    { \"method\": \"GET\",    \"path\": \"/layouts/{name}\",          \"auth\": true,  \"desc\": \"one layout's screens and panels\" },\n"
 "    { \"method\": \"POST\",   \"path\": \"/layouts/{name}\",          \"auth\": true,  \"desc\": \"apply the posted layout and store it under {name}\" },\n"
@@ -899,6 +1026,8 @@ esp_err_t webcfg_start(void)
         .uri = "/layouts*", .method = HTTP_POST, .handler = layouts_post };
     static const httpd_uri_t k_lay_del = {
         .uri = "/layouts*", .method = HTTP_DELETE, .handler = layouts_delete };
+    static const httpd_uri_t k_ep_auth = {
+        .uri = "/endpoints/*", .method = HTTP_POST, .handler = post_ep_auth };
     static const httpd_uri_t k_shot = {
         .uri = "/screenshot", .method = HTTP_GET, .handler = get_screenshot };
 
@@ -910,6 +1039,7 @@ esp_err_t webcfg_start(void)
     httpd_register_uri_handler(s_server, &k_schema);
     httpd_register_uri_handler(s_server, &k_seen);
     httpd_register_uri_handler(s_server, &k_shot);
+    httpd_register_uri_handler(s_server, &k_ep_auth);
     httpd_register_uri_handler(s_server, &k_lay_get);
     httpd_register_uri_handler(s_server, &k_lay_post);
     httpd_register_uri_handler(s_server, &k_lay_del);

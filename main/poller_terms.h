@@ -37,6 +37,12 @@ typedef struct {
     uint8_t n, head;
     float   last;
     bool    valid;
+    /* The previous reading, stored or not. Baselines are spaced out, so the
+     * newest one in the ring can be many polls old; a counter that reset and
+     * has since climbed back past it would not look like a reset against
+     * that. Against the reading before this one, it always does. */
+    double  prev_v;
+    bool    has_prev;
 } win_ring_t;
 
 typedef struct {
@@ -72,6 +78,11 @@ typedef struct {
     int          nb;
     double       le[TERM_MAX_BUCKETS];
     double       cum[TERM_MAX_BUCKETS];
+    /* The distribution the quantile was taken from on this scrape: the
+     * window's deltas, or cum itself for all-time. Kept so the histogram
+     * tile draws the same observations its headline number describes. */
+    double       use[TERM_MAX_BUCKETS];
+    bool         use_ok;
 
     /*
      * --- carried between scrapes, and across a reload when the term above

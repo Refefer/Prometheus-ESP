@@ -16,7 +16,10 @@
 #include <stdint.h>
 
 /* Return false to abort the transfer (the sink has what it needs, or the body
- * is malformed). The connection is then closed and dropped, never reused. */
+ * is malformed). The connection is closed there and then -- esp_http_client
+ * ignores what its event handler returns, so closing the client from inside
+ * the handler is the only thing that actually stops the body arriving -- and
+ * it is dropped, never reused. */
 typedef bool (*http_chunk_cb)(void *ctx, const char *data, size_t len);
 
 /* How a request failed, in terms that map to a distinct user action rather
@@ -32,6 +35,9 @@ typedef enum {
     HTTP_ERR_TRANSPORT,  /* connection refused, reset, etc. */
     HTTP_ERR_GZIP,       /* body arrived compressed and we cannot inflate it */
     HTTP_ERR_ABORTED,    /* the sink stopped us */
+    HTTP_ERR_STATUS,     /* some other non-2xx: 429, 400, a redirect loop */
+    HTTP_ERR_TOO_SLOW,   /* bytes kept arriving but the whole body overran its
+                          * budget: a trickle, which no idle timeout catches */
 } http_err_class_t;
 
 typedef struct {
@@ -52,8 +58,14 @@ typedef struct {
  * corrupt each other's transfer.
  *
  * `auth_header` is a complete Authorization value ("Bearer ..." /
- * "Basic ...") or NULL.
+ * "Basic ...") or NULL; NULL also removes one a cached connection carried.
+ *
+ * `timeout_ms` bounds each socket operation, as esp_http_client means it, and
+ * the transfer as a whole is given HTTP_TOTAL_BUDGET_X times that. Without
+ * the second bound a server that sends a few bytes just inside every idle
+ * timeout holds the calling task for ever.
  */
+#define HTTP_TOTAL_BUDGET_X 4
 esp_err_t http_get_stream(int slot, const char *url, const char *auth_header,
                           http_chunk_cb cb, void *ctx, int timeout_ms,
                           http_result_t *out);
@@ -62,3 +74,14 @@ esp_err_t http_get_stream(int slot, const char *url, const char *auth_header,
 void http_drop_slot(int slot);
 
 const char *http_err_text(http_err_class_t k);
+
+/* The same, but a bare status class says which status: "HTTP 429". `buf` is
+ * only written for that case; the returned pointer is what to show. */
+const char *http_result_text(const http_result_t *r, char *buf, size_t cap);
+
+/*
+ * A URL as it may be logged: anything before an '@' in the authority is
+ * replaced, because that is where a user:password sits and the serial log is
+ * not where it belongs. Returns `out`.
+ */
+const char *http_url_for_log(const char *url, char *out, size_t cap);
