@@ -67,6 +67,11 @@ static void clear_page(void)
 
     s_dd_networks = s_lbl_apinfo = s_lbl_status = NULL;
     s_btn_join = s_spinner = NULL;
+
+    /* A join in progress belongs to the page being replaced. Left running,
+     * its timer pulled the user onto "Connected" from wherever they had gone,
+     * or failed into a status label that no longer existed. */
+    if (s_join_timer) { lv_timer_del(s_join_timer); s_join_timer = NULL; }
 }
 
 static void close_cb(lv_event_t *e)
@@ -231,7 +236,13 @@ static void rescan_cb(lv_event_t *e)
     lv_dropdown_set_options(s_dd_networks, "Scanning...");
     set_status("Scanning for networks...", SEV_OK);
     /* 4KB is what esp32flight uses for the same job and has proven enough. */
-    xTaskCreate(scan_task, "wifi_scan", 4096, NULL, 3, NULL);
+    if (xTaskCreate(scan_task, "wifi_scan", 4096, NULL, 3, NULL) != pdPASS) {
+        /* Only the task clears the flag, and with it set the Wi-Fi step is
+         * dead until a power cycle. */
+        s_scan_busy = false;
+        lv_dropdown_set_options(s_dd_networks, "");
+        set_status("Out of memory; tap rescan to try again", SEV_CRIT);
+    }
 }
 
 static void pass_done_cb(const char *text, void *user)
