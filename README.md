@@ -210,8 +210,10 @@ which metrics appear is compiled in.
 | Auto-rotate through screens, paused by a touch | done |
 | Per-core CPU and heap readout (`/status`, serial heartbeat) | done |
 
-Not built yet: editable warn/crit thresholds, SUMMARY and RATE renderers, the
-PromQL client, a night blackout schedule, OTA, history that survives a reboot.
+Not built yet: an on-glass editor for warn/crit thresholds (they are honoured
+when pushed in the config), SUMMARY and RATE renderers, the PromQL client (an
+endpoint of `kind: promapi` is refused, not scraped as text), a night blackout
+schedule, OTA, history that survives a reboot.
 
 ## Using it
 
@@ -425,6 +427,22 @@ fails, one at a time on one task. An endpoint no screen reads is not polled.
 An exporter that does not answer at all holds that task for its
 `timeout_ms` (8 s by default) and then backs off exponentially to five
 minutes, so the other screens slip by at most that much and only rarely.
+A response that keeps trickling is cut off at four times `timeout_ms`.
+
+`"enabled": false` stops an endpoint being polled without deleting it.
+
+An exporter behind authentication takes `"auth": 1` (Bearer) or `2` (Basic)
+on its endpoint, and the credential itself separately, so that it never
+appears in `config.json`:
+
+```
+curl -X POST -H "X-Auth: $TOK" --data-binary @token.txt http://$D/endpoints/4/auth
+```
+
+The body is the token for Bearer, or `user:password` for Basic; an empty body
+removes it. A URL carrying `user:password@` is refused for the same reason.
+Certificates are always verified against the built-in CA bundle; there is no
+`insecure_tls`.
 
 Repointing a screen with tiles on it restarts every rate and chart on it --
 they are measurements of a different process now. A tile whose metric the new
@@ -599,9 +617,9 @@ knowing about, because both fail silently on a real panel rather than loudly:
   `999` and `1.00k`. Each flap is a repaint, and it reads as the *number*
   being unstable rather than the display.
 - **The digits-only font charset.** The large display faces carry only
-  `" !%+,-./0-9:"`. A glyph missing from an LVGL font draws as *nothing*, so a
+  `" !$%+,-./0-9:"` and four currency marks. A glyph missing from an LVGL font draws as *nothing*, so a
   formatter that put a letter in the numeric field would make the value vanish
-  from the tile. The test sweeps 112 value/mode combinations to hold it.
+  from the tile. The test sweeps 128 value/mode combinations to hold it.
 
 To add a real capture to the corpus:
 
@@ -694,7 +712,10 @@ partitions.csv       16 MB: dual OTA slots + config/data LittleFS
 
 - `LVGL_PORT_AVOID_TEAR_ENABLE` in `main/lvgl_port.h` -- the buffer-strategy
   knob: two PSRAM framebuffers with vsync flips (no tearing, +750 KB PSRAM) vs
-  one framebuffer plus a small SRAM draw buffer (cheap, can tear).
+  one framebuffer plus a draw buffer (can tear). That buffer is 800x100
+  pixels of *internal* SRAM as written -- 160 KB of the scarce heap, and the
+  boot asserts if it is not there -- so shrink `LVGL_PORT_BUFFER_HEIGHT` or
+  move it to PSRAM before trying this.
 - `EXAMPLE_LCD_PIXEL_CLOCK_HZ` in `main/waveshare_rgb_lcd_port.h` -- scanout
   bandwidth: 16 MHz (~31 Hz refresh, headroom) vs 21 MHz (~41 Hz, tighter).
 - `CONFIG_SPIRAM_FETCH_INSTRUCTIONS` / `CONFIG_SPIRAM_RODATA` in
