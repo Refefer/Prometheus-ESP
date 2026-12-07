@@ -96,7 +96,8 @@ typedef struct {
  *
  * The split exists because the large display faces are DIGITS ONLY (see
  * tools/gen_fonts.sh): `num` is guaranteed to contain nothing outside
- * " !%+,-./0-9:" whenever *numeric_only is true, so it is safe to render with
+ * " !$%+,-./0-9:" and the currency marks U+00A2 U+00A3 U+00A5 U+20AC (the set
+ * ui_fmt_digits_safe() accepts) whenever *numeric_only is true, so it is safe to render with
  * them. Durations set *numeric_only false -- "3d 4h" needs letters -- and the
  * caller must fall back to a text face for those.
  *

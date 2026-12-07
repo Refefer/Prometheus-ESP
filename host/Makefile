@@ -7,7 +7,10 @@
 #   make        build and run
 #   make asan   the same under ASan + UBSan
 CC     ?= cc
-CFLAGS ?= -std=c11 -Wall -Wextra -Wshadow -O1 -g -I../main
+# The include path is not optional, so it is not in the variable a caller's
+# environment replaces: `CFLAGS=-O0 make` used to lose it and stop building.
+CFLAGS ?= -std=c11 -Wall -Wextra -Wshadow -O1 -g
+override CFLAGS += -I../main
 SRCS    = test_fmt.c ../main/ui_fmt.c
 
 .PHONY: test asan clean

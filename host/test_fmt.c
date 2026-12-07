@@ -222,6 +222,12 @@ static void test_duration(void)
         { 15120.0,   "4h 12m" },
         { 273600.0,  "3d 4h"  },
         { 1555200.0, "18d"    },
+        /* The unit is chosen from what is printed, so nothing reads "1000 us"
+         * or "60 s", and a sentinel does not wrap. */
+        { 0.0009996, "1 ms"   },
+        { 59.6,      "1m 00s" },
+        { 3599.6,    "1h 00m" },
+        { 1.0e300,   ">999999d" },
     };
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
         ui_fmt_duration(cases[i].s, b, sizeof(b));
@@ -398,6 +404,10 @@ static void test_axis(void)
     CHECK(strcmp(out, "0") == 0, "zero tick -> \"%s\"", out);
 
     /* Everything else still carries its magnitude. */
+    ui_fmt_axis(0.0004, &pinned, out, sizeof(out));
+    CHECK(strcmp(out, "4e-4") == 0, "a tick below the ladder is not zero, got \"%s\"", out);
+    ui_fmt_axis(1.0e-16, &si, out, sizeof(out));
+    CHECK(out[0] != '0', "sub-pico tick is not \"0p\", got \"%s\"", out);
     ui_fmt_axis(2.0e8, &pinned, out, sizeof(out));
     CHECK(strcmp(out, "200M") == 0, "pinned tick -> \"%s\"", out);  /* terse: no space */
 
@@ -411,7 +421,8 @@ static void test_charset_invariant(void)
 {
     printf("digits-only font charset invariant\n");
     /* The same set ui_fmt_digits_safe enforces and gen_fonts.sh generates. */
-    static const char *allowed = " !$%+,-./0123456789:";
+    static const char *allowed = " !$%+,-./0123456789:"
+                                 "\xC2\xA2\xC2\xA3\xC2\xA5\xE2\x82\xAC";   /* cent pound yen euro */
     const fmt_mode_t modes[] = { FMT_RAW, FMT_SI, FMT_IEC, FMT_PCT_01,
                                  FMT_PCT_100, FMT_RATE_SI, FMT_RATE_IEC,
                                  FMT_RATE_HOUR };
