@@ -234,6 +234,14 @@ static void kind_cb(lv_event_t *e)
     if (p == NULL) return;
     tile_kind_t k = (tile_kind_t)(intptr_t)lv_event_get_user_data(e);
 
+    /* A panel of several lines has no one number for another widget to
+     * show, and a push of what that would save is refused. */
+    if (p->op == OP_LINES && k != TILE_CHART) {
+        ui_toast("This tile draws several lines; only a chart can",
+                 SEV_WARN, 2500);
+        return;
+    }
+
     /* Growing to satisfy a renderer's minimum is better than silently falling
      * back to something else -- picking "Chart" and getting a sparkline with
      * no explanation is worse than the tile getting bigger. */
@@ -285,6 +293,10 @@ static void multi_cb(lv_event_t *e)
     (void)e;
     cfg_panel_t *p = panel();
     if (p == NULL) return;
+    if (p->op == OP_LINES) {
+        ui_toast("This tile already draws one line per series", SEV_WARN, 2500);
+        return;
+    }
     p->multi = !p->multi;
     if (p->multi && p->kind != TILE_MULTI) {
         /* Showing every series as one number would just sum them, which is

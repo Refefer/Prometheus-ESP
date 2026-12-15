@@ -56,6 +56,10 @@ tools/screenshot.py --host $D --token $TOK panel.png        # needs Pillow
 - Counters become rates over a window you choose; histograms give bucket
   distributions and derived quantiles; gauges range against the largest
   value seen or a pinned maximum.
+- Multi-line charts: up to four series on one chart with a legend, on one
+  shared axis, a second right-hand axis, or each on its own range. Charts can
+  plot growth since their left edge, which is what makes lifetime totals
+  readable.
 - Derived tiles: share, ratio, difference and sum of two series, computed on
   rates rather than lifetime totals.
 - Format inferred from Prometheus naming: `_bytes` is IEC, `_seconds` is a
@@ -202,6 +206,7 @@ which metrics appear is compiled in.
 | Per-tile settings: widget, span, title, series mode | done |
 | Renderers: stat, sparkline, chart, bar, gauge, status, histogram, multi | done |
 | Derived tiles: share / ratio / difference / sum of two series | done |
+| Multi-line charts: one line per term, legend, shared or own axis | done |
 | Config persists across power loss (atomic writes) | done |
 | Multiple screens, swipe between them | done |
 | Layouts saved by name, switched from the header | done |
@@ -550,7 +555,11 @@ to one number. That is the `sum by()` of this format:
 | `fmt` | auto, raw, si, bytes, percent, percent100, duration, rate, rate_bytes, bool |
 | `reduce` | sum, avg, min, max, count, first |
 | `agg` | last, rate |
-| `op` | none, share (a/(a+b)), ratio (a/b), diff, sum |
+| `op` | none, share (a/(a+b)), ratio (a/b), diff, sum, lines (each term its own line; chart only) |
+| `axis` | shared, own -- how an `op: lines` chart ranges its lines |
+| `plot` | value, growth -- a chart's readings, or what each line added since the left edge |
+| term `label` | an `op: lines` line's legend name, up to 15 characters |
+| term `side` | left, right -- which axis the line reads against (`op: lines`, `axis: shared`) |
 | `window_s` | seconds the rate or quantile covers; 0 = one poll, or all-time for a quantile |
 
 Each term is reduced first and rated second -- `rate(sum(x))`. A push is
@@ -568,6 +577,51 @@ combine them: `share %` (a/(a+b)), `ratio` (a/b), `a - b`, `a + b`. Both
 operands go through the panel's aggregation first, so on counters this is a
 ratio of RATES, matching what `rate(a)/rate(a+b)` means rather than a lifetime
 average that stops moving.
+
+### Multi-line charts
+
+`"op": "lines"` is the one op that does not combine: a `chart` draws each of
+its two to four terms as its own line, in the theme's series colours, with a
+legend of names and current values where the single number would be. The
+parser refuses `lines` on any other kind, and the tile editor will not change
+the kind of such a tile.
+
+```json
+{ "title": "Token totals", "kind": "chart", "fmt": "si", "unit": "tok",
+  "op": "lines", "plot": "growth",
+  "col": 0, "row": 0, "w": 4, "h": 2,
+  "terms": [
+    { "sel": "vllm:prompt_tokens_total",        "agg": "last", "label": "Prefill" },
+    { "sel": "vllm:prompt_tokens_cached_total", "agg": "last", "label": "Cached" },
+    { "sel": "vllm:generation_tokens_total",    "agg": "last", "label": "Decode",
+      "side": "right" }
+  ]
+}
+```
+
+Three settings decide how the lines read:
+
+- **`side`** puts a line on a second, numbered axis on the right, labelled in
+  that line's colour. Decode tokens run at about 2% of prefill, so on the left
+  axis decode is a flat line along the floor; on its own axis it has the full
+  height. At least one line stays on the left.
+- **`plot: growth`** plots what each line added since the chart's left edge
+  rather than its value. A lifetime total moves well under 1% across the ten
+  minutes a chart spans, so plotted as-is it is a flat line under an axis that
+  reads 1.66G to 1.68G. As growth it starts at zero, its slope is the rate,
+  and the axis reads tokens added. The legend still gives the totals, and the
+  caption says "added over last 10 min". Works on a single-line chart too.
+- **`axis: own`** gives every line the full height on its own range and drops
+  the axis numbers, since no one scale is true of every line. The shape of
+  each line is all it shows; prefer `side` when you want to read values off
+  the plot.
+
+The legend always gives each line's real value, with its own unit prefix.
+
+A term without a `label` is named after its metric, minus the namespace and
+`_total`: `vllm:prompt_tokens_total` becomes `prompt_tokens`. A line with no
+reading in a poll leaves a gap rather than dropping to zero, and the other
+lines carry on.
 
 ## The serial console
 

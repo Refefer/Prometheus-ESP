@@ -37,6 +37,9 @@
  * fit vanished from the browser without a word. */
 #define CFG_SEL_MAX        256
 #define CFG_TITLE_MAX       32
+/* A term's legend name on a multi-line chart. Short because four of them
+ * share one row of a 380px tile. */
+#define CFG_TERM_LABEL_MAX  16
 
 typedef enum { EP_TEXT = 0, EP_PROMAPI } ep_kind_t;
 
@@ -79,6 +82,12 @@ typedef struct {
     uint8_t   agg;               /* agg_mode_t: AGG_LAST or AGG_RATE */
     uint16_t  window_s;          /* 0 = one poll interval (or all-time for q) */
     float     q;                 /* >0: histogram quantile instead of a value */
+    /* Legend name when the panel draws each term as a line; "" derives one
+     * from the metric name. Presentation only. */
+    char      label[CFG_TERM_LABEL_MAX];
+    /* chart_side_t: the axis this term's line reads against. Presentation
+     * only, and only meaningful under OP_LINES, where the parser checks it. */
+    uint8_t   side;
 } cfg_term_t;
 
 typedef enum {
@@ -87,6 +96,12 @@ typedef enum {
     OP_RATIO,      /* a / b      -- ratio against a total or a capacity */
     OP_DIFF,       /* a - b      -- headroom */
     OP_SUM,        /* a + b      -- combined throughput */
+    /*
+     * Not a combination: every term is drawn as its own line on one chart.
+     * Only a chart can show that, so the parser refuses it on any other kind
+     * and the tile editor will not change the kind out from under it.
+     */
+    OP_LINES,
 } panel_op_t;
 typedef enum { AUTH_NONE = 0, AUTH_BEARER, AUTH_BASIC } auth_kind_t;
 
@@ -143,6 +158,12 @@ typedef struct {
     /* How the indicator is coloured: one theme colour, or a ramp across the
      * range. Presentation only. */
     uint8_t     ramp;
+    /* chart_axis_t: whether a multi-line chart's lines share one y range or
+     * each fill the plot on its own. Presentation only. */
+    uint8_t     axis;
+    /* chart_plot_t: a chart's values, or each line's growth across the
+     * plot. Presentation only; ignored by every kind but chart. */
+    uint8_t     plot;
     uint8_t     screen;              /* index into screens[] */
     uint8_t     col, row, w, h;
     /* A multi-series panel matches every series of its metric rather than one,

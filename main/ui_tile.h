@@ -29,6 +29,45 @@ typedef enum {
 } tile_kind_t;
 
 /*
+ * How a multi-line chart ranges its lines.
+ *
+ * Shared is the honest default: one axis, every line against it. Own lets
+ * each line fill the plot, for lines whose magnitudes differ so much that a
+ * shared axis flattens the small ones into the floor -- decode tokens beside
+ * prefill tokens, 2% of the height. The axis carries no numbers then, since
+ * no one scale is true of every line; the legend carries the values.
+ */
+typedef enum {
+    CHART_AXIS_SHARED = 0,
+    CHART_AXIS_OWN,
+} chart_axis_t;
+
+/*
+ * Which y axis a line reads against, on a shared-axis multi-line chart. A
+ * line far smaller than the others -- decode beside prefill -- goes on the
+ * right and gets a numbered axis of its own rather than lying on the floor.
+ */
+typedef enum {
+    CHART_SIDE_LEFT = 0,
+    CHART_SIDE_RIGHT,
+} chart_side_t;
+
+/*
+ * What a chart plots. A lifetime total moves well under 1% in the ten
+ * minutes a chart spans, so plotted as-is it is a flat line under an axis
+ * reading 1.66G..1.68G. Growth plots what each line added since the chart's
+ * left edge instead: it starts at zero and its slope is the rate. The value
+ * above the plot, or the legend, still reads the total.
+ */
+typedef enum {
+    CHART_PLOT_VALUE = 0,
+    CHART_PLOT_GROWTH,
+} chart_plot_t;
+
+/* Lines one chart draws. Equal to CFG_MAX_TERMS, which config.c asserts. */
+#define TILE_LINES_MAX 4
+
+/*
  * What a reading can be trusted for. One state rather than a set of flags,
  * so "valid and warming" or "missing and valid" cannot be expressed. Produced
  * by the poller, consumed by the renderers.
@@ -52,6 +91,15 @@ typedef struct {
     float       warn, crit;       /* NAN = no threshold */
     bool        lower_is_worse;   /* thresholds compare the other way */
     uint8_t     ramp;             /* ramp_t: how the indicator is coloured */
+    /* Lines on a chart: 1 for every ordinary tile, 2..TILE_LINES_MAX when
+     * the panel draws each term separately. Part of the data, so it cannot
+     * change without data_fp changing too. */
+    uint8_t     n_lines;
+    uint8_t     axis;             /* chart_axis_t; presentation only */
+    uint8_t     plot;             /* chart_plot_t; presentation only */
+    /* Bit k set: line k reads against the right axis. Only ever set on a
+     * shared-axis multi-line chart, and never for every line. */
+    uint8_t     right_mask;
     /* config_panel_fingerprint of the panel behind this tile. A tile whose
      * fingerprint changed is showing a different series, so its accumulated
      * history is no longer about what it is about to display. */
@@ -86,7 +134,9 @@ typedef struct {
     float        peak;        /* largest seen; the auto full scale */
     bool         seen_fraction;  /* has this series ever been fractional? */
 
-    /* Multi-series extras. */
+    /* Multi-series extras. A multi-line chart reads its lines from here too,
+     * in term order: child_value is in the displayed domain and NAN where a
+     * term has no reading, and child_num carries the unit as well. */
     uint8_t        n_children;
     uint8_t        n_matched;     /* may exceed n_children; the tile says "+N" */
     const char   (*child_label)[20];
@@ -121,6 +171,10 @@ struct tile_inst {
      * copied out under a lock on every repaint, and only the visible tiles
      * ever need it. */
     float     hist[TILE_HIST_MAX];
+    /* Lines 1.. of a multi-line chart, TILE_HIST_MAX apiece and indexed like
+     * hist (which holds line 0), so every line shares hist_n. PSRAM, and
+     * NULL on every other tile. NAN marks a poll a line had no reading in. */
+    float    *xhist;
     uint16_t  hist_n;
     uint16_t  hist_interval_s;  /* spacing of the points in hist; 0 = none yet */
     uint32_t  last_seq;       /* seq of the newest reading in hist */

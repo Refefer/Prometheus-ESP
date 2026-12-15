@@ -66,17 +66,28 @@ static const lv_font_t *num_font(const tile_inst_t *t, bool numeric_only)
     return FONT_NUM_M;
 }
 
+/* The extent of the finite values among n; false when there are none. A
+ * multi-line chart records NAN for a line that had no reading, and one NAN
+ * in a min/max scan poisons the whole range. */
+static bool span_of(const float *v, int n, float *lo_out, float *hi_out)
+{
+    bool any = false;
+    float lo = 0, hi = 0;
+    for (int i = 0; i < n; i++) {
+        if (!isfinite(v[i])) continue;
+        if (!any || v[i] < lo) lo = v[i];
+        if (!any || v[i] > hi) hi = v[i];
+        any = true;
+    }
+    *lo_out = lo;
+    *hi_out = hi;
+    return any;
+}
+
 /* Snap a range to a 1/2/5 x 10^n ladder so the axis lands on readable
  * numbers, with headroom so the line does not touch the frame. */
-static void nice_range(const float *v, int n, float *lo_out, float *hi_out)
+static void nice_from(float lo, float hi, float *lo_out, float *hi_out)
 {
-    if (n <= 0) { *lo_out = 0; *hi_out = 1; return; }
-
-    float lo = v[0], hi = v[0];
-    for (int i = 1; i < n; i++) {
-        if (v[i] < lo) lo = v[i];
-        if (v[i] > hi) hi = v[i];
-    }
     if (lo > 0 && lo < hi * 0.5f) lo = 0;      /* prefer a zero baseline */
     if (hi == lo) { hi = lo + (lo == 0 ? 1.0f : fabsf(lo) * 0.1f); }
 
@@ -113,23 +124,99 @@ typedef struct {
     int8_t           scale;
     bool             group;
     fmt_mode_t       fmt;        /* for the axis's base, not its unit */
+
+    /* Where the plot starts: under the value, or under the legend. */
+    lv_coord_t       top;
+
+    /*
+     * A multi-line chart. sers[0] is ser; n_ser is 1 on every other chart.
+     * In own-axis mode each line keeps its own range, with the same
+     * hysteresis the shared one has, and `own` is the mode the gutter was
+     * last fitted for.
+     */
+    uint8_t            n_ser;
+    lv_chart_series_t *sers[TILE_LINES_MAX];
+    float              own_lo[TILE_LINES_MAX], own_hi[TILE_LINES_MAX];
+    int                own_stale[TILE_LINES_MAX];
+    bool               own;
+    lv_coord_t         leg_w;                 /* one legend entry's width */
+    lv_obj_t          *leg_bar[TILE_LINES_MAX];
+    lv_obj_t          *leg_name[TILE_LINES_MAX];
+    lv_obj_t          *leg_val[TILE_LINES_MAX];
+
+    /*
+     * The right-hand axis, for lines the spec puts there: its own range and
+     * hysteresis, its own gutter, and its labels in the colour of its line
+     * so it is plain which line it belongs to. `right` is whether it was
+     * last fitted as present.
+     */
+    bool               right;
+    float              rlo, rhi;
+    int                rstale;
+    lv_coord_t         rgutter;
+    lv_color_t         rcol;
+    bool               rcol_set;  /* one line on the right: label in its colour */
+    /* Plotting growth since the left edge rather than the value; the
+     * caption says so. */
+    bool               growth;
 } chart_priv_t;
 
 #define CHART_TOP 68      /* the value occupies the top of a chart tile */
 #define CAP_H     16      /* the "last 10 min" caption under the plot */
+#define LEG_PITCH 28      /* one row of a multi-line chart's legend */
 
 /*
- * Size the axis gutter to the labels it will carry. The three tick labels
- * are known once the range is: format them the way chart_tick_cb will and
- * measure. A fixed gutter was 44px, which "100,000" in the small face does
- * not fit -- the leading digit fell off the tile's edge.
+ * Track a range against the data's extent [dlo, dhi]. Rescales only when a
+ * value falls outside it, or when it has been more than 3x too wide for a
+ * while: without the hysteresis the axis moves on nearly every poll and the
+ * line jumps around inside a tile only 128px tall. True when it moved.
  */
-static void chart_fit_axis(chart_priv_t *p)
+static bool range_track(float *lo, float *hi, int *stale, float dlo, float dhi)
+{
+    float nlo, nhi;
+    nice_from(dlo, dhi, &nlo, &nhi);
+    bool outside = dlo < *lo || dhi > *hi;
+    float used = nhi - nlo, have = *hi - *lo;
+    if (have > 0 && used > 0 && have > used * 3.0f) (*stale)++;
+    else *stale = 0;
+    if (outside || have <= 0 || *stale > 10) {
+        *lo = nlo; *hi = nhi; *stale = 0;
+        return true;
+    }
+    return false;
+}
+
+/* Put the plot between a left and a right gutter, each axis with tick labels
+ * or not. */
+static void chart_place(chart_priv_t *p, lv_coord_t gl, lv_coord_t gr)
+{
+    if (gl == p->gutter && gr == p->rgutter) return;
+    p->gutter  = gl;
+    p->rgutter = gr;
+
+    lv_obj_set_size(p->chart, p->w - gl - gr, p->h - p->top - CAP_H);
+    lv_obj_set_pos(p->chart, gl, p->top);
+    lv_chart_set_axis_tick(p->chart, LV_CHART_AXIS_PRIMARY_Y,
+                           0, 0, 3, 1, !p->own, gl);
+    /* A major count of 0 is how LVGL is told there is no axis at all. */
+    lv_chart_set_axis_tick(p->chart, LV_CHART_AXIS_SECONDARY_Y,
+                           0, 0, p->right ? 3 : 0, 1, p->right, gr);
+    lv_obj_set_x(p->cap, gl);
+}
+
+/*
+ * The gutter one axis needs for its labels. The three tick labels are known
+ * once the range is: format them the way chart_tick_cb will and measure. A
+ * fixed gutter was 44px, which "100,000" in the small face does not fit --
+ * the leading digit fell off the tile's edge.
+ */
+static lv_coord_t axis_gutter(const chart_priv_t *p, float lo, float hi,
+                              lv_coord_t label_gap)
 {
     lv_coord_t widest = 0;
     for (int i = 0; i < 3; i++) {
         char txt[24];
-        float v = p->lo + (p->hi - p->lo) * (float)i / 2.0f;
+        float v = lo + (hi - lo) * (float)i / 2.0f;
         fmt_style_t sy = { ui_fmt_magnitude(p->fmt), "", p->scale, p->group,
                            NULL, NULL };
         ui_fmt_axis(v, &sy, txt, sizeof(txt));
@@ -137,18 +224,25 @@ static void chart_fit_axis(chart_priv_t *p)
                                          0, LV_TEXT_FLAG_NONE);
         if (tw > widest) widest = tw;
     }
-    /* Label sits label_gap left of the tick; 4px more keeps it off the edge. */
-    lv_coord_t gutter = widest
-                      + lv_obj_get_style_pad_left(p->chart, LV_PART_TICKS) + 4;
-    if (gutter < 28) gutter = 28;
-    if (gutter == p->gutter) return;
-    p->gutter = gutter;
+    /* Label sits label_gap off the plot; 4px more keeps it off the edge. */
+    lv_coord_t g = widest + label_gap + 4;
+    return g < 28 ? 28 : g;
+}
 
-    lv_obj_set_size(p->chart, p->w - gutter - 4, p->h - CHART_TOP - CAP_H);
-    lv_obj_set_pos(p->chart, gutter, CHART_TOP);
-    lv_chart_set_axis_tick(p->chart, LV_CHART_AXIS_PRIMARY_Y,
-                           0, 0, 3, 1, true, gutter);
-    lv_obj_set_x(p->cap, gutter);
+/*
+ * Size both gutters to the labels they carry. Lines on their own ranges
+ * share no scale, so the left axis then has no numbers and gives its gutter
+ * back to the plot; with no right-hand line the right gutter is a margin.
+ */
+static void chart_fit_axis(chart_priv_t *p)
+{
+    lv_coord_t gl = p->own ? 4
+                  : axis_gutter(p, p->lo, p->hi,
+                                lv_obj_get_style_pad_left(p->chart, LV_PART_TICKS));
+    lv_coord_t gr = !p->right ? 4
+                  : axis_gutter(p, p->rlo, p->rhi,
+                                lv_obj_get_style_pad_right(p->chart, LV_PART_TICKS));
+    chart_place(p, gl, gr);
 }
 
 /*
@@ -170,60 +264,148 @@ static void chart_caption(chart_priv_t *p, int points, uint16_t interval_s)
 {
     if (interval_s == 0) interval_s = 10;
     int span = points * (int)interval_s;
+    /* A growth plot's axis reads "added since the left edge", which the
+     * caption is the only place to say. */
+    const char *what = p->growth ? "added over last" : "last";
     if (span >= 60 && (span % 60 == 0 || span >= 540)) {
-        label_set_fmt_if_changed(p->cap, "last %d min", (span + 30) / 60);
+        label_set_fmt_if_changed(p->cap, "%s %d min", what, (span + 30) / 60);
     } else {
-        label_set_fmt_if_changed(p->cap, "last %d s", span);
+        label_set_fmt_if_changed(p->cap, "%s %d s", what, span);
     }
+}
+
+/* The first finite value of n, or NAN. */
+static float first_finite(const float *v, int n)
+{
+    for (int i = 0; i < n; i++) if (isfinite(v[i])) return v[i];
+    return NAN;
+}
+
+/* Widen [*a, *b] to take in [lo, hi]; *any says whether it holds anything. */
+static void extent_add(float *a, float *b, bool *any, float lo, float hi)
+{
+    if (!*any || lo < *a) *a = lo;
+    if (!*any || hi > *b) *b = hi;
+    *any = true;
 }
 
 /* Refill the chart from the tile's history, rescaling if needed. */
 static void chart_sync(tile_inst_t *t, chart_priv_t *p, int points)
 {
     int n = t->hist_n < points ? t->hist_n : points;
-    const float *src = t->hist + (t->hist_n - n);
     if (n <= 0) return;
 
-    float lo, hi;
-    nice_range(src, n, &lo, &hi);
+    /* Line 0 is the tile's own history; the rest are in xhist, which is
+     * absent if PSRAM ran out -- then the chart draws line 0 alone. */
+    const float *src[TILE_LINES_MAX];
+    int lines = 1;
+    src[0] = t->hist + (t->hist_n - n);
+    if (p->n_ser > 1 && t->xhist) {
+        lines = p->n_ser;
+        for (int k = 1; k < lines; k++) {
+            src[k] = t->xhist + (size_t)(k - 1) * TILE_HIST_MAX
+                   + (t->hist_n - n);
+        }
+    }
 
     /*
-     * Rescale only when a sample falls outside the current range, or when the
-     * range has been more than 3x too wide for a while. Without the
-     * hysteresis the axis moves on nearly every poll and the line jumps
-     * around inside a tile that is only 128px tall.
+     * Modes are read from the spec on every pass: they are presentation, so
+     * they can change under a tile that was adopted rather than rebuilt. The
+     * sparkline (no axis) only ever plots its one value.
      */
-    bool outside = false;
-    for (int i = 0; i < n; i++) {
-        if (src[i] < p->lo || src[i] > p->hi) { outside = true; break; }
-    }
-    float used = hi - lo, have = p->hi - p->lo;
-    if (have > 0 && used > 0 && have > used * 3.0f) p->stale_range++;
-    else p->stale_range = 0;
+    bool own    = p->axis && lines > 1 && t->spec->axis == CHART_AXIS_OWN;
+    bool growth = p->axis && t->spec->plot == CHART_PLOT_GROWTH;
+    uint8_t rmask = own ? 0
+                  : (uint8_t)(t->spec->right_mask & ((1u << lines) - 1u));
+    bool right  = p->axis && rmask != 0;
 
-    if (outside || have <= 0 || p->stale_range > 10) {
-        p->lo = lo; p->hi = hi; p->stale_range = 0;
-        lv_chart_set_range(p->chart, LV_CHART_AXIS_PRIMARY_Y, 0, CHART_SPAN);
-        if (p->axis) chart_fit_axis(p);
+    bool refit = false;
+    if (own != p->own || right != p->right) {
+        p->own   = own;
+        p->right = right;
+        p->gutter = -1;               /* re-place even at the same widths:
+                                       * tick labels come or go */
+        refit = true;
+    }
+    if (growth != p->growth) {
+        /* Another domain entirely: every range is re-derived. */
+        p->growth = growth;
+        p->hi = p->lo;
+        p->rhi = p->rlo;
+        for (int k = 0; k < TILE_LINES_MAX; k++) p->own_hi[k] = p->own_lo[k];
     }
 
-    float span = p->hi - p->lo;
-    if (span <= 0) span = 1;
+    /* Growth is measured from each line's first reading on the plot. */
+    float base[TILE_LINES_MAX];
+    for (int k = 0; k < lines; k++) {
+        base[k] = 0.0f;
+        if (growth) {
+            float b = first_finite(src[k], n);
+            if (isfinite(b)) base[k] = b;
+        }
+    }
+
+    float lo[TILE_LINES_MAX], hi[TILE_LINES_MAX];
+    if (own) {
+        for (int k = 0; k < lines; k++) {
+            float a, b;
+            if (span_of(src[k], n, &a, &b)) {
+                range_track(&p->own_lo[k], &p->own_hi[k], &p->own_stale[k],
+                            a - base[k], b - base[k]);
+            }
+            lo[k] = p->own_lo[k];
+            hi[k] = p->own_hi[k];
+        }
+    } else {
+        float la = 0, lb = 0, ra = 0, rb = 0;
+        bool lany = false, rany = false;
+        int n_right = 0, first_right = -1;
+        for (int k = 0; k < lines; k++) {
+            bool on_right = rmask & (1u << k);
+            if (on_right) {
+                n_right++;
+                if (first_right < 0) first_right = k;
+            }
+            float a, b;
+            if (!span_of(src[k], n, &a, &b)) continue;
+            if (on_right) extent_add(&ra, &rb, &rany, a - base[k], b - base[k]);
+            else          extent_add(&la, &lb, &lany, a - base[k], b - base[k]);
+        }
+        if (lany && range_track(&p->lo, &p->hi, &p->stale_range, la, lb)) {
+            refit = true;
+        }
+        if (rany && range_track(&p->rlo, &p->rhi, &p->rstale, ra, rb)) {
+            refit = true;
+        }
+        p->rcol_set = n_right == 1;
+        if (p->rcol_set) p->rcol = COL_SERIES(first_right);
+        for (int k = 0; k < lines; k++) {
+            bool on_right = rmask & (1u << k);
+            lo[k] = on_right ? p->rlo : p->lo;
+            hi[k] = on_right ? p->rhi : p->hi;
+        }
+    }
+    if (refit && p->axis) chart_fit_axis(p);
 
     lv_chart_set_point_count(p->chart, (uint16_t)points);
-    for (int i = 0; i < points; i++) {
-        lv_coord_t y;
-        if (i < points - n) {
-            y = LV_CHART_POINT_NONE;     /* not enough history yet: a gap,
-                                          * not a line pinned to the floor */
-        } else {
-            float v = src[i - (points - n)];
-            float f = (v - p->lo) / span;
-            if (f < 0) f = 0;
-            if (f > 1) f = 1;
-            y = (lv_coord_t)(f * CHART_SPAN);
+    for (int k = 0; k < lines; k++) {
+        float span = hi[k] - lo[k];
+        if (span <= 0) span = 1;
+        for (int i = 0; i < points; i++) {
+            lv_coord_t y = LV_CHART_POINT_NONE;   /* no history yet, or no
+                                                   * reading: a gap, not a
+                                                   * line pinned to the floor */
+            if (i >= points - n) {
+                float v = src[k][i - (points - n)];
+                if (isfinite(v)) {
+                    float f = (v - base[k] - lo[k]) / span;
+                    if (f < 0) f = 0;
+                    if (f > 1) f = 1;
+                    y = (lv_coord_t)(f * CHART_SPAN);
+                }
+            }
+            lv_chart_set_value_by_id(p->chart, p->sers[k], (uint16_t)i, y);
         }
-        lv_chart_set_value_by_id(p->chart, p->ser, (uint16_t)i, y);
     }
     lv_chart_refresh(p->chart);
 }
@@ -245,6 +427,8 @@ static lv_obj_t *make_chart(tile_inst_t *t, lv_obj_t *body, chart_priv_t *p,
     lv_obj_clear_flag(p->chart, LV_OBJ_FLAG_CLICKABLE);
 
     p->ser = lv_chart_add_series(p->chart, COL_ACCENT, LV_CHART_AXIS_PRIMARY_Y);
+    p->sers[0] = p->ser;
+    p->n_ser = 1;
     /* 3px: a 2px line is genuinely hard to see on this panel from across a
      * room, and the cost is nothing. */
     lv_obj_set_style_line_width(p->chart, 3, LV_PART_ITEMS);
@@ -412,7 +596,17 @@ static void chart_tick_cb(lv_event_t *e)
     if (p == NULL) return;
     if (dsc->text == NULL) return;
 
-    if (dsc->id == LV_CHART_AXIS_PRIMARY_Y) {
+    if (dsc->id == LV_CHART_AXIS_PRIMARY_Y && p->own) {
+        dsc->text[0] = '\0';      /* no one scale is true of every line */
+    } else if (dsc->id == LV_CHART_AXIS_SECONDARY_Y) {
+        if (!p->right) { dsc->text[0] = '\0'; return; }
+        float frac = (float)dsc->value / (float)CHART_SPAN;
+        float v = p->rlo + frac * (p->rhi - p->rlo);
+        fmt_style_t sy = { ui_fmt_magnitude(p->fmt), "", p->scale, p->group,
+                           NULL, NULL };
+        ui_fmt_axis(v, &sy, dsc->text, (size_t)dsc->text_length);
+        if (p->rcol_set && dsc->label_dsc) dsc->label_dsc->color = p->rcol;
+    } else if (dsc->id == LV_CHART_AXIS_PRIMARY_Y) {
         float frac = (float)dsc->value / (float)CHART_SPAN;
         float v = p->lo + frac * (p->hi - p->lo);
         fmt_style_t sy = { ui_fmt_magnitude(p->fmt), "", p->scale, p->group,
@@ -420,6 +614,88 @@ static void chart_tick_cb(lv_event_t *e)
         ui_fmt_axis(v, &sy, dsc->text, (size_t)dsc->text_length);
     } else {
         dsc->text[0] = '\0';      /* x ticks are handled by the caption */
+    }
+}
+
+/*
+ * A multi-line chart: one series per line in the theme's categorical colours,
+ * and a legend in place of the single value -- there is no one value. Two
+ * entries a row on a 2-wide tile, four on a 4-wide one, and the plot starts
+ * under however many rows that takes.
+ */
+static void lines_build(tile_inst_t *t, lv_obj_t *body, chart_priv_t *p)
+{
+    int n = t->spec->n_lines;
+    if (n > TILE_LINES_MAX) n = TILE_LINES_MAX;
+    p->n_ser = (uint8_t)n;
+    lv_chart_set_series_color(p->chart, p->sers[0], COL_SERIES(0));
+    for (int k = 1; k < n; k++) {
+        p->sers[k] = lv_chart_add_series(p->chart, COL_SERIES(k),
+                                         LV_CHART_AXIS_PRIMARY_Y);
+    }
+
+    lv_obj_add_flag(p->val, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(p->suf, LV_OBJ_FLAG_HIDDEN);
+
+    int cols = p->w >= 700 ? TILE_LINES_MAX : 2;
+    if (cols > n) cols = n;
+    int rows = (n + cols - 1) / cols;
+    p->leg_w = p->w / cols;
+    for (int k = 0; k < n; k++) {
+        lv_coord_t x = (lv_coord_t)((k % cols) * p->leg_w);
+        lv_coord_t y = (lv_coord_t)((k / cols) * LEG_PITCH);
+
+        /* A short bar rather than a dot: it reads as "this line". */
+        lv_obj_t *bar = lv_obj_create(body);
+        lv_obj_set_size(bar, 14, 4);
+        lv_obj_set_pos(bar, x, y + 11);
+        lv_obj_set_style_radius(bar, 2, 0);
+        lv_obj_set_style_bg_color(bar, COL_SERIES(k), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_pad_all(bar, 0, 0);
+        p->leg_bar[k] = bar;
+
+        p->leg_name[k] = make_label(body, FONT_S, COL_DIM);
+        lv_label_set_long_mode(p->leg_name[k], LV_LABEL_LONG_DOT);
+        lv_label_set_text(p->leg_name[k], "");
+        lv_obj_set_pos(p->leg_name[k], x + 20, y + 5);
+
+        p->leg_val[k] = make_label(body, FONT_L, COL_TEXT);
+        lv_label_set_text(p->leg_val[k], "--");
+        lv_obj_set_pos(p->leg_val[k], x + 20, y);
+    }
+    p->top = (lv_coord_t)(rows * LEG_PITCH + 6);
+}
+
+/*
+ * One legend entry: name, then value. The value is what the entry is for, so
+ * it keeps its full width and the name gives way, down to a few letters.
+ */
+static void lines_legend(chart_priv_t *p, const tile_data_t *d)
+{
+    bool ok = d->state == MS_OK;
+    for (int k = 0; k < p->n_ser; k++) {
+        /* The names arrive with the first reading; until then, and through
+         * a failed scrape, the last ones stay up. */
+        if (ok && k < d->n_children) {
+            label_set_if_changed(p->leg_name[k], d->child_label[k]);
+        }
+        const char *v = ok && k < d->n_children ? d->child_num[k] : "--";
+        label_set_if_changed(p->leg_val[k], v);
+        text_color_if_changed(p->leg_val[k], ok ? COL_TEXT : COL_STALE);
+
+        const char *nm = lv_label_get_text(p->leg_name[k]);
+        lv_coord_t vw = lv_txt_get_width(v, (uint32_t)strlen(v), FONT_L, 0,
+                                         LV_TEXT_FLAG_NONE);
+        lv_coord_t nw = lv_txt_get_width(nm, (uint32_t)strlen(nm), FONT_S, 0,
+                                         LV_TEXT_FLAG_NONE);
+        lv_coord_t room = p->leg_w - 20 - 8 - vw - 6;
+        if (room < 24) room = 24;
+        if (nw > room) nw = room;
+        lv_obj_set_width(p->leg_name[k], nw);
+        lv_coord_t x0 = lv_obj_get_x(p->leg_bar[k]);
+        lv_obj_set_x(p->leg_val[k], x0 + 20 + nw + (nw ? 6 : 0));
     }
 }
 
@@ -454,6 +730,12 @@ static void chartt_build(tile_inst_t *t, lv_obj_t *body)
     lv_obj_set_style_text_font(p->chart, FONT_XS, LV_PART_TICKS);
     lv_obj_set_style_text_color(p->chart, COL_DIM, LV_PART_TICKS);
     lv_obj_add_event_cb(p->chart, chart_tick_cb, LV_EVENT_DRAW_PART_BEGIN, t);
+    /* The right axis: values are mapped to 0..CHART_SPAN on both sides, and
+     * its labels sit as far off the plot as the left ones do. */
+    lv_chart_set_range(p->chart, LV_CHART_AXIS_SECONDARY_Y, 0, CHART_SPAN);
+    lv_obj_set_style_pad_right(p->chart,
+                               lv_obj_get_style_pad_left(p->chart, LV_PART_TICKS),
+                               LV_PART_TICKS);
 
     p->cap = make_label(body, FONT_XS, COL_DIM);
     lv_label_set_text(p->cap, "");      /* written by the first update */
@@ -463,9 +745,12 @@ static void chartt_build(tile_inst_t *t, lv_obj_t *body)
     p->axis = true;
     p->w = w;
     p->h = h;
+    p->top = CHART_TOP;
     p->gutter = 0;
+    p->rgutter = 0;
     p->lo = 0;
     p->hi = 1;
+    if (t->spec->n_lines > 1) lines_build(t, body, p);
     chart_fit_axis(p);
 }
 
@@ -476,6 +761,18 @@ static void chartt_update(tile_inst_t *t, const tile_data_t *d)
     p->scale = d->scale;
     p->group = d->group;
     p->fmt   = d->fmt;
+
+    int points = chart_points_for(d->interval_s);
+    if (p->n_ser > 1) {
+        lines_legend(p, d);
+        chart_sync(t, p, points);
+        /* With no single value to sit beside, a state has nowhere to go
+         * but the caption. */
+        if (d->state == MS_OK) chart_caption(p, points, d->interval_s);
+        else label_set_if_changed(p->cap, d->restarted ? "restarted"
+                                          : tile_state_caption(d));
+        return;
+    }
 
     const char *txt = d->state == MS_OK ? d->num : "--";
     const lv_font_t *f = fit_font(d->numeric_only ? FONT_NUM_L : FONT_XL, txt,
@@ -489,9 +786,8 @@ static void chartt_update(tile_inst_t *t, const tile_data_t *d)
     label_set_if_changed(p->suf, suf_text(d));
     lv_obj_align_to(p->suf, p->val, LV_ALIGN_OUT_RIGHT_BOTTOM, 8, -8);
 
-    int points = chart_points_for(d->interval_s);
+    chart_sync(t, p, points);         /* first: it settles p->growth */
     chart_caption(p, points, d->interval_s);
-    chart_sync(t, p, points);
 }
 
 const tile_vt_t tile_chart_vt = {
