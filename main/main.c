@@ -282,6 +282,10 @@ typedef struct {
     uint16_t interval_s;      /* spacing of v[], so a rebuild cannot launder it */
     uint32_t stamp;           /* when it was stashed, for eviction */
     float    v[TILE_HIST_MAX];
+    /* A multi-line chart's other lines, laid out like tile_inst_t.xhist.
+     * PSRAM, allocated the first time a slot keeps one and then reused. */
+    float   *xv;
+    bool     has_xv;          /* xv holds this stash's lines */
 } hist_keep_t;
 static hist_keep_t s_keep[CFG_MAX_PANELS];
 static uint32_t    s_keep_stamp;
@@ -310,6 +314,18 @@ static void hist_stash(const tile_inst_t *t, const tile_spec_t *sp)
     slot->last_seq = t->last_seq;
     slot->interval_s = t->hist_interval_s;
     memcpy(slot->v, t->hist, sizeof(float) * t->hist_n);
+
+    size_t xn = (size_t)(TILE_LINES_MAX - 1) * TILE_HIST_MAX;
+    slot->has_xv = false;
+    if (t->xhist) {
+        if (slot->xv == NULL) {
+            slot->xv = heap_caps_malloc(xn * sizeof(float), MALLOC_CAP_SPIRAM);
+        }
+        if (slot->xv) {
+            memcpy(slot->xv, t->xhist, xn * sizeof(float));
+            slot->has_xv = true;
+        }
+    }
 }
 
 static int s_hist_kept;   /* restored on the last rebuild, for the log line */
@@ -321,6 +337,13 @@ static void hist_apply(tile_inst_t *t, const tile_spec_t *sp)
         if (!s_keep[i].used) continue;
         if (s_keep[i].panel_id != sp->panel_id) continue;
         if (s_keep[i].data_fp != sp->data_fp) return;   /* different series now */
+        /* Same series, so the same number of lines -- but line 0 alone,
+         * with the rest blank, would draw as if the others had stopped. */
+        if ((t->xhist != NULL) != s_keep[i].has_xv) return;
+        if (t->xhist) {
+            memcpy(t->xhist, s_keep[i].xv,
+                   sizeof(float) * (TILE_LINES_MAX - 1) * TILE_HIST_MAX);
+        }
         t->hist_n   = s_keep[i].n;
         t->last_seq = s_keep[i].last_seq;
         t->hist_interval_s = s_keep[i].interval_s;
@@ -413,6 +436,17 @@ static void build_tiles(lv_obj_t *scr)
         sp->warn  = p->warn; sp->crit = p->crit;
         sp->lower_is_worse = p->lower_is_worse;
         sp->ramp  = p->ramp;
+        sp->n_lines = p->op == OP_LINES ? p->n_terms : 1;
+        sp->axis  = p->axis;
+        sp->plot  = p->plot;
+        sp->right_mask = 0;
+        if (p->op == OP_LINES && p->axis == CHART_AXIS_SHARED) {
+            for (int k = 0; k < p->n_terms && k < TILE_LINES_MAX; k++) {
+                if (p->terms[k].side == CHART_SIDE_RIGHT) {
+                    sp->right_mask |= (uint8_t)(1u << k);
+                }
+            }
+        }
         sp->data_fp = config_panel_fingerprint(p);
 
         adopt[want_n] = -1;

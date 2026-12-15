@@ -905,7 +905,8 @@ static esp_err_t get_schema(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json");
 
-    char ek[160], ef[200], er[100], ea[80], eo[80], es[120], ep[80];
+    char ek[160], ef[200], er[100], ea[80], eo[80], es[120], ep[80], ex[40],
+         ed[40], ec[40];
     config_enum_values("kind",   ek, sizeof(ek));
     config_enum_values("fmt",    ef, sizeof(ef));
     config_enum_values("reduce", er, sizeof(er));
@@ -913,6 +914,9 @@ static esp_err_t get_schema(httpd_req_t *req)
     config_enum_values("op",     eo, sizeof(eo));
     config_enum_values("scale",  es, sizeof(es));
     config_enum_values("ramp",   ep, sizeof(ep));
+    config_enum_values("axis",   ex, sizeof(ex));
+    config_enum_values("side",   ed, sizeof(ed));
+    config_enum_values("plot",   ec, sizeof(ec));
 
     char buf[1600];
     snprintf(buf, sizeof(buf),
@@ -920,7 +924,7 @@ static esp_err_t get_schema(httpd_req_t *req)
 "  \"schema\": %u,\n"
 "  \"grid\": { \"cols\": %d, \"rows\": %d, \"max_panels\": %d, \"max_terms\": %d,\n"
 "             \"max_screens\": %d, \"note\": \"max_panels is the total across every screen\" },\n"
-"  \"model\": \"A panel draws one number. It has TERMS; each term selects a set of series and reduces that set to a scalar, and an op combines the terms.\",\n"
+"  \"model\": \"A panel draws one number. It has TERMS; each term selects a set of series and reduces that set to a scalar, and an op combines the terms -- except op lines, where a chart draws each term as its own line.\",\n"
 "  \"enums\": {\n"
 "    \"kind\":   [%s],\n"
 "    \"scale\":  [%s],\n"
@@ -928,11 +932,14 @@ static esp_err_t get_schema(httpd_req_t *req)
 "    \"fmt\":    [%s],\n"
 "    \"reduce\": [%s],\n"
 "    \"agg\":    [%s],\n"
-"    \"op\":     [%s]\n"
+"    \"op\":     [%s],\n"
+"    \"axis\":   [%s],\n"
+"    \"side\":   [%s],\n"
+"    \"plot\":   [%s]\n"
 "  },\n",
         (unsigned)CFG_SCHEMA_VERSION, GRID_COLS, GRID_ROWS,
         CFG_MAX_PANELS, CFG_MAX_TERMS, CFG_MAX_SCREENS,
-        ek, es, ep, ef, er, ea, eo);
+        ek, es, ep, ef, er, ea, eo, ex, ed, ec);
     httpd_resp_send_chunk(req, buf, HTTPD_RESP_USE_STRLEN);
 
     httpd_resp_sendstr_chunk(req,
@@ -947,7 +954,9 @@ static esp_err_t get_schema(httpd_req_t *req)
 "    \"panel.col/row\":  \"top-left cell; col+w and row+h must stay inside the grid\",\n"
 "    \"panel.screen\":   \"which page the tile is on, swiped between; must be < the length of screens[]\",\n"
 "    \"panel.w/h\":      \"span in cells; a widget below its minimum is refused (chart and histogram need 2x2, multi needs 2x1)\",\n"
-"    \"panel.op\":       \"share = a/(a+b), ratio = a/b, diff = a-b, sum = a+b+...; none means a single term\",\n"
+"    \"panel.op\":       \"share = a/(a+b), ratio = a/b, diff = a-b, sum = a+b+...; none means a single term; lines draws each of 2-4 terms as its own line and is refused on any kind but chart\",\n"
+"    \"panel.axis\":     \"op lines only: shared puts every line on one labelled y axis; own lets each line fill the plot on its own range and drops the axis numbers, for lines too far apart in size to read on one scale (the legend still gives each line's value)\",\n"
+"    \"panel.plot\":     \"chart only: value plots the reading; growth plots what each line added since the chart's left edge, so it starts at 0 and its slope is the rate -- for lifetime totals, which barely move across ten minutes. The value or legend still reads the total\",\n"
 "    \"panel.vmin/vmax\":\"gauge and bar range, in the DISPLAYED domain: a percent panel reads 0..100 whatever its source ratio is. null means auto -- 100 for a percent, and otherwise the largest value seen so far, which is the only full scale available for something like a concurrency limit the server does not export. The peak resets when the device restarts or the panel's terms change.\",\n"
 "    \"panel.warn/crit\":\"threshold colouring; null means none\",\n"
 "    \"panel.multi\":    \"show every matching series as ranked rows instead of one number\",\n"
@@ -959,7 +968,9 @@ static esp_err_t get_schema(httpd_req_t *req)
 "    \"term.reduce\":    \"collapses the matched set to a scalar; this is the sum by() of this format\",\n"
 "    \"term.agg\":       \"last takes the value; rate differences it over window_s\",\n"
 "    \"term.window_s\":  \"seconds a rate or quantile covers; 0 means one poll, or all-time for a quantile\",\n"
-"    \"term.q\":         \"histogram quantile, 0-1; null or 0 means this is not a quantile panel\"\n"
+"    \"term.q\":         \"histogram quantile, 0-1; null or 0 means this is not a quantile panel\",\n"
+"    \"term.label\":     \"op lines only: the line's legend name, up to 15 characters; empty takes the metric name without its namespace and _total\",\n"
+"    \"term.side\":      \"op lines with axis shared only: right puts this line on a second, numbered axis on the right, for a line too small to read against the others; at least one line stays left\"\n"
 "  },\n"
 "  \"notes\": [\n"
 "    \"Each term is reduced first and rated second: rate(sum(x)).\",\n"

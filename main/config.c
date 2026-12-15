@@ -121,8 +121,20 @@ static const enum_name_t k_aggs[] = {
 };
 static const enum_name_t k_ops[] = {
     { OP_NONE, "none" }, { OP_SHARE, "share" }, { OP_RATIO, "ratio" },
-    { OP_DIFF, "diff" }, { OP_SUM, "sum" }, { 0, NULL },
+    { OP_DIFF, "diff" }, { OP_SUM, "sum" }, { OP_LINES, "lines" },
+    { 0, NULL },
 };
+static const enum_name_t k_axes[] = {
+    { CHART_AXIS_SHARED, "shared" }, { CHART_AXIS_OWN, "own" }, { 0, NULL },
+};
+static const enum_name_t k_sides[] = {
+    { CHART_SIDE_LEFT, "left" }, { CHART_SIDE_RIGHT, "right" }, { 0, NULL },
+};
+static const enum_name_t k_plots[] = {
+    { CHART_PLOT_VALUE, "value" }, { CHART_PLOT_GROWTH, "growth" }, { 0, NULL },
+};
+_Static_assert(CFG_MAX_TERMS == TILE_LINES_MAX,
+               "a multi-line chart draws one line per term");
 
 /*
  * Where a rejected document is described from.
@@ -188,7 +200,7 @@ static int name_to_enum_ck(const cJSON *o, const char *key,
         }
         char list[176];
         enum_list(tab, list, sizeof(list));
-        perr(pe, "%s: \"%s\" is not a %s; expected one of: %s",
+        perr(pe, "%s: \"%s\" is not a valid %s; expected one of: %s",
              where, v->valuestring, key, list);
         return def;
     }
@@ -242,14 +254,14 @@ static const char *const k_keys_screen[] = { "title", "pinned", "ep", NULL };
 static const char *const k_keys_panel[] = {
     /* "ep" is schema 2's per-panel endpoint: still read, and must agree with
      * the panel's screen */
-    "id", "ep", "title", "unit", "kind", "fmt", "op", "scale", "group", "prefix", "suffix", "ramp", "terms",
+    "id", "ep", "title", "unit", "kind", "fmt", "op", "scale", "group", "prefix", "suffix", "ramp", "axis", "plot", "terms",
     "vmin", "vmax", "warn", "crit", "multi", "lower_is_worse",
     "screen", "col", "row", "w", "h",
     /* schema 1 spelled a panel's single term inline; still accepted */
     "sel", "sel_b", "agg", "window_s", "q", NULL,
 };
 static const char *const k_keys_term[] = {
-    "sel", "reduce", "agg", "window_s", "q", NULL,
+    "sel", "reduce", "agg", "window_s", "q", "label", "side", NULL,
 };
 
 /* ------------------------------------------------------------- writing */
@@ -328,6 +340,8 @@ static void write_presentation(FILE *f, const config_t *c)
             write_escaped(f, enum_to_name(k_aggs, tm->agg));
             fprintf(f, ", \"window_s\": %u", (unsigned)tm->window_s);
             fputs(", \"q\": ", f); write_float(f, tm->q);
+            fputs(", \"label\": ", f); write_escaped(f, tm->label);
+            fputs(", \"side\": ", f);  write_escaped(f, enum_to_name(k_sides, tm->side));
             fputs(" }", f);
         }
         fputs("]", f);
@@ -342,6 +356,8 @@ static void write_presentation(FILE *f, const config_t *c)
         fputs(", \"prefix\": ", f); write_escaped(f, p->prefix);
         fputs(", \"suffix\": ", f); write_escaped(f, p->suffix);
         fputs(", \"ramp\": ", f);   write_escaped(f, enum_to_name(k_ramps, p->ramp));
+        fputs(", \"axis\": ", f);   write_escaped(f, enum_to_name(k_axes, p->axis));
+        fputs(", \"plot\": ", f);   write_escaped(f, enum_to_name(k_plots, p->plot));
         fprintf(f, ", \"lower_is_worse\": %s, \"screen\": %u,"
                    " \"col\": %u, \"row\": %u, \"w\": %u, \"h\": %u }%s\n",
                 p->lower_is_worse ? "true" : "false",
@@ -789,6 +805,8 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
                     tm->window_s = (uint16_t)get_int(tit, "window_s", 0);
                     float tq     = get_float(tit, "q");
                     tm->q        = isnan(tq) ? 0.0f : tq;
+                    get_str(tit, "label", tm->label, sizeof(tm->label), pe);
+                    tm->side = (uint8_t)name_to_enum_ck(tit, "side", k_sides, CHART_SIDE_LEFT, pe, where);
                     if (tm->sel[0]) p->n_terms++;
                 }
             } else {
@@ -826,6 +844,8 @@ static bool parse_into_ex(config_t *cfg, const char *json, size_t len, bool full
             get_str(it, "prefix", p->prefix, sizeof(p->prefix), pe);
             get_str(it, "suffix", p->suffix, sizeof(p->suffix), pe);
             p->ramp = (uint8_t)name_to_enum_ck(it, "ramp", k_ramps, RAMP_NONE, pe, where);
+            p->axis = (uint8_t)name_to_enum_ck(it, "axis", k_axes, CHART_AXIS_SHARED, pe, where);
+            p->plot = (uint8_t)name_to_enum_ck(it, "plot", k_plots, CHART_PLOT_VALUE, pe, where);
             p->lower_is_worse = get_bool(it, "lower_is_worse", false);
             p->screen = (uint8_t)get_int(it, "screen", 0);
             p->col = (uint8_t)get_int(it, "col", 0);
@@ -1220,6 +1240,36 @@ static bool validate(const config_t *c, char *err, size_t cap)
             snprintf(err, cap, "%s has an operator but one term", w_);
             return false;
         }
+        if (p->op == OP_LINES && p->kind != TILE_CHART) {
+            snprintf(err, cap, "%s: op \"lines\" draws each term as a line, "
+                               "which only kind \"chart\" can show", w_);
+            return false;
+        }
+        /*
+         * A right-hand line needs a chart of several lines on one shared
+         * scale to be beside. Anywhere else there is no second axis to put
+         * it on, and a "right" that silently meant nothing would be a lie.
+         */
+        int n_right = 0;
+        for (int k = 0; k < p->n_terms; k++) {
+            if (p->terms[k].side == CHART_SIDE_RIGHT) n_right++;
+        }
+        if (n_right && (p->op != OP_LINES || p->axis != CHART_AXIS_SHARED)) {
+            snprintf(err, cap, "%s: side \"right\" puts a line on a second "
+                               "axis, which only op \"lines\" with axis "
+                               "\"shared\" has", w_);
+            return false;
+        }
+        if (n_right && n_right == p->n_terms) {
+            snprintf(err, cap, "%s: every line is on the right; leave at "
+                               "least one on the left", w_);
+            return false;
+        }
+        if (p->op == OP_LINES && p->multi) {
+            snprintf(err, cap, "%s: op \"lines\" and multi both ask for one "
+                               "entry per series; choose one", w_);
+            return false;
+        }
         if (!isnan(p->vmin) && !isnan(p->vmax) && p->vmin >= p->vmax) {
             snprintf(err, cap, "%s: vmin %g is not below vmax %g",
                      w_, (double)p->vmin, (double)p->vmax);
@@ -1308,7 +1358,10 @@ void config_enum_values(const char *which, char *out, size_t cap)
         strcmp(which, "agg")    == 0 ? k_aggs    :
         strcmp(which, "op")     == 0 ? k_ops     :
         strcmp(which, "scale")  == 0 ? k_scales  :
-        strcmp(which, "ramp")   == 0 ? k_ramps   : NULL;
+        strcmp(which, "ramp")   == 0 ? k_ramps   :
+        strcmp(which, "axis")   == 0 ? k_axes    :
+        strcmp(which, "side")   == 0 ? k_sides   :
+        strcmp(which, "plot")   == 0 ? k_plots   : NULL;
     if (tab == NULL) return;
 
     size_t w = 0;

@@ -58,6 +58,8 @@ typedef struct {
     bool         multi;
     uint8_t      n_terms;
     term_rt_t    terms[CFG_MAX_TERMS];
+    /* Legend names, for a panel that draws each term as a line. */
+    char         line_label[CFG_MAX_TERMS][POLLER_CHILD_LABEL];
 
     fmt_state_t  fmt_state;
 
@@ -276,6 +278,33 @@ static void child_label_of(const prom_sample_t *s, const term_rt_t *tm,
     }
     out[o] = '\0';
     if (out[0] == '\0') strncpy(out, "value", cap - 1);
+}
+
+/*
+ * A line's legend name: the term's own label, else the metric name with the
+ * parts every metric of a family shares taken off -- the "vllm:" namespace
+ * and the "_total" every counter ends in -- since the legend is short and
+ * "prompt_tokens" says what "vllm:prompt_tokens_total" does.
+ */
+static void line_label_of(const cfg_term_t *ct, const term_rt_t *tm,
+                          char out[POLLER_CHILD_LABEL])
+{
+    memset(out, 0, POLLER_CHILD_LABEL);
+    if (ct->label[0]) {
+        strncpy(out, ct->label, POLLER_CHILD_LABEL - 1);
+        return;
+    }
+    const char *n = tm->name;
+    size_t len = tm->name_len;
+    const char *colon = memchr(n, ':', len);
+    while (colon) {
+        len -= (size_t)(colon + 1 - n);
+        n = colon + 1;
+        colon = memchr(n, ':', len);
+    }
+    if (len > 6 && memcmp(n + len - 6, "_total", 6) == 0) len -= 6;
+    if (len > POLLER_CHILD_LABEL - 1) len = POLLER_CHILD_LABEL - 1;
+    memcpy(out, n, len);
 }
 
 static bool on_sample(void *ctx, const prom_sample_t *s)
@@ -509,6 +538,54 @@ static void row_presentation(const watch_rt_t *w, poller_metric_t *m)
     m->fmt = (uint8_t)w->fmt;
 }
 
+/* What a value reads as on the tile: a percent panel's 0..1 ratio is 0..100
+ * there, and an hourly panel's per-second rate is per hour. */
+static double displayed(const watch_rt_t *w, double v)
+{
+    if (w->fmt == FMT_PCT_01)    return v * 100.0;
+    if (w->fmt == FMT_RATE_HOUR) return v * 3600.0;
+    return v;
+}
+
+/*
+ * A multi-line chart's lines, in the multi-series fields: one child per term,
+ * in term order rather than ranked, because a line keeps its colour. Each is
+ * formatted with its own state, so one line near a prefix boundary does not
+ * make another flap, and carries its unit with it: the lines of one chart can
+ * sit three prefixes apart, so a shared suffix would be wrong for all but one.
+ */
+static void lines_row(watch_rt_t *w, poller_metric_t *m, const double *v)
+{
+    _Static_assert(CFG_MAX_TERMS <= POLLER_MAX_CHILDREN,
+                   "a line needs a child slot per term");
+    for (int k = 0; k < w->n_terms; k++) {
+        strncpy(m->child_label[k], w->line_label[k], POLLER_CHILD_LABEL - 1);
+        m->child_order[k] = (uint8_t)k;
+        if (!isfinite(v[k])) {
+            m->child_value[k] = NAN;
+            strncpy(m->child_num[k], "--", sizeof(m->child_num[k]) - 1);
+            continue;
+        }
+        m->child_value[k] = (float)displayed(w, v[k]);
+        char num[POLLER_TEXT_MAX], suf[12];
+        bool numeric;
+        fmt_style_t sy = { w->fmt, w->unit, w->scale, w->group,
+                           w->prefix, w->suffix };
+        ui_fmt_value(v[k], &sy, &w->child_fmt[k], num, sizeof(num),
+                     suf, sizeof(suf), &numeric);
+        /* "1.63 Gtok" fits with room to spare; a pinned prefix with
+         * thousands separators may not, and then the unit is what goes. */
+        size_t cap = sizeof(m->child_num[k]);
+        strlcpy(m->child_num[k], num, cap);
+        if (suf[0]) {
+            strlcat(m->child_num[k], " ", cap);
+            strlcat(m->child_num[k], suf, cap);
+        }
+    }
+    m->n_children = w->n_terms;
+    m->n_matched  = w->n_terms;
+}
+
 /*
  * One watch's row from the scrape that just finished. Everything that was in
  * the row before is replaced, so a row never mixes this scrape with the last.
@@ -666,6 +743,19 @@ static void compute_row(watch_rt_t *w, poller_metric_t *m, int64_t t,
             shown = any ? acc : NAN;
             break;
         }
+        case OP_LINES:
+            /*
+             * Every term is its own line, so there is no one number. The
+             * headline -- which drives the state, the seq and the freshness
+             * dot -- is the first line with a reading: one exporter series
+             * going missing should leave a gap in its own line, not stop the
+             * whole chart.
+             */
+            for (int k = 0; k < w->n_terms; k++) {
+                if (isfinite(v[k])) { shown = v[k]; break; }
+            }
+            lines_row(w, m, v);
+            break;
         case OP_NONE:
         default:
             shown = v[0];
@@ -736,10 +826,7 @@ static void compute_row(watch_rt_t *w, poller_metric_t *m, int64_t t,
          * ranges, the peak) wants what the tile says, not what the
          * formatter will later turn it into.
          */
-        double disp = shown;
-        if (w->fmt == FMT_PCT_01)         disp = shown * 100.0;
-        else if (w->fmt == FMT_RATE_HOUR) disp = shown * 3600.0;
-        m->value = (float)disp;
+        m->value = (float)displayed(w, shown);
         if (isfinite(m->value) && m->value > w->peak) w->peak = m->value;
         m->peak = (float)w->peak;
         m->seen_fraction = w->fmt_state.seen_fraction;
@@ -1363,6 +1450,11 @@ static void reload_watches(void)
 
         /* An operator with only one operand is not an operator. */
         if (w->op != OP_NONE && w->n_terms < 2) w->op = OP_NONE;
+        /* The parser refuses lines with multi; a row cannot be both. */
+        if (w->op == OP_LINES) w->multi = false;
+        for (int k = 0; k < w->n_terms; k++) {
+            line_label_of(&p->terms[k], &w->terms[k], w->line_label[k]);
+        }
 
         if (p->title[0]) {
             strncpy(w->label, p->title, sizeof(w->label) - 1);

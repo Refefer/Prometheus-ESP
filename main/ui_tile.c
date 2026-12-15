@@ -6,6 +6,7 @@
 #include "ui_layout.h"
 #include "ui_widgets.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include <math.h>
@@ -106,6 +107,17 @@ tile_inst_t *tile_create(lv_obj_t *parent, const tile_spec_t *spec)
     t->vt   = vt_for_span(spec->kind, spec->w, spec->h);
     t->last_sev = SEV_COUNT;    /* force the first style write */
 
+    /* PSRAM: up to 2.4KB a chart, which the internal heap cannot spare.
+     * Failing leaves a chart of its first line rather than no tile. */
+    if (spec->n_lines > 1) {
+        size_t n = (size_t)(TILE_LINES_MAX - 1) * TILE_HIST_MAX;
+        t->xhist = heap_caps_malloc(n * sizeof(float), MALLOC_CAP_SPIRAM);
+        if (t->xhist == NULL) {
+            ESP_LOGW(TAG, "\"%s\": no PSRAM for %u lines; drawing one",
+                     spec->title ? spec->title : "?", spec->n_lines);
+        }
+    }
+
     t->shell = make_card(parent);
     lv_obj_set_size(t->shell, TILE_W(spec->w), TILE_H(spec->h));
     lv_obj_set_pos(t->shell, TILE_X(spec->col), TILE_Y(spec->row));
@@ -185,6 +197,23 @@ const char *tile_state_caption(const tile_data_t *d)
     }
 }
 
+/* Append to one line's history of n points, shifting the oldest out when it
+ * is full. The caller advances the shared count once for every line. */
+static void hist_push(float *h, uint16_t n, float v)
+{
+    if (n < TILE_HIST_MAX) {
+        h[n] = v;
+    } else {
+        memmove(h, h + 1, (TILE_HIST_MAX - 1) * sizeof(float));
+        h[TILE_HIST_MAX - 1] = v;
+    }
+}
+
+static float line_value(const tile_data_t *d, int k)
+{
+    return (k < d->n_children && d->child_value) ? d->child_value[k] : NAN;
+}
+
 void tile_update(tile_inst_t *t, const tile_data_t *d)
 {
     if (t == NULL || d == NULL) return;
@@ -204,14 +233,22 @@ void tile_update(tile_inst_t *t, const tile_data_t *d)
         t->hist_interval_s = d->interval_s;
     }
 
-    if (d->state == MS_OK && isfinite(d->value) && d->seq != t->last_seq) {
+    /*
+     * A multi-line chart records every line at every reading, NAN where a
+     * line had none, so the lines stay aligned on one hist_n and a gap is
+     * drawn as a gap. Line 0 lives in hist like any tile's single line.
+     */
+    bool lines = t->spec->n_lines > 1;
+    if (d->state == MS_OK && (lines || isfinite(d->value)) &&
+        d->seq != t->last_seq) {
         t->last_seq = d->seq;
-        if (t->hist_n < TILE_HIST_MAX) {
-            t->hist[t->hist_n++] = d->value;
-        } else {
-            memmove(t->hist, t->hist + 1, (TILE_HIST_MAX - 1) * sizeof(float));
-            t->hist[TILE_HIST_MAX - 1] = d->value;
+        bool full = t->hist_n >= TILE_HIST_MAX;
+        hist_push(t->hist, t->hist_n, lines ? line_value(d, 0) : d->value);
+        for (int k = 1; lines && t->xhist && k < t->spec->n_lines; k++) {
+            hist_push(t->xhist + (size_t)(k - 1) * TILE_HIST_MAX, t->hist_n,
+                      line_value(d, k));
         }
+        if (!full) t->hist_n++;
     }
 
     severity_t sev = severity_of(t->spec, d);
@@ -249,5 +286,6 @@ void tile_destroy(tile_inst_t *t)
     if (t == NULL) return;
     if (t->vt->destroy) t->vt->destroy(t);
     if (t->shell) lv_obj_del(t->shell);
+    heap_caps_free(t->xhist);
     free(t);
 }
